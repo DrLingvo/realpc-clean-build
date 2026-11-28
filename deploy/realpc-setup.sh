@@ -2,6 +2,7 @@
 ###############################################################################
 # realpc-setup.sh - install and update the open realpc build on Proxmox VE 9.
 # Repository: DrLingvo/realpc-clean-build
+# Script-Version: 1.1.0  (bump on every change to this script)
 #
 # Modes: check | normal | strong | update | configvm | rollback
 #   normal   Install QEMU with host-sensors, OVMF and ACPI files.
@@ -716,10 +717,13 @@ verify_prebuilt_module(){
   [[ "$new_vm" == "$rel "* ]] \
     || die "Prebuilt KVM vermagic '$new_vm' does not match running kernel $rel"
   current="$(modinfo -n kvm 2>/dev/null)" || die "Cannot resolve the active kvm.ko with modinfo"
-  current_vm="$(modinfo -F vermagic "$current" 2>/dev/null)" \
-    || die "Cannot read the active kvm.ko vermagic"
+  current_vm="$(modinfo -F vermagic "$current" 2>/dev/null || true)"
+  # A kvm.ko from another build (e.g. a different vendor's) may already be installed. That is
+  # not a reason to refuse: the module only has to match the RUNNING kernel, which is checked
+  # above and enforced by the config/Module.symvers ABI hashes below. So a difference from the
+  # currently-installed module is a warning, and we replace it.
   [[ "$new_vm" == "$current_vm" ]] \
-    || die "Prebuilt KVM vermagic differs from the installed kvm.ko"
+    || warn "Installed kvm.ko vermagic (${current_vm:-unknown}) differs from the prebuilt ($new_vm); it will be replaced. The config/Module.symvers ABI match against the running kernel below is the safety gate."
   modinfo "$mod" 2>/dev/null | grep -q '^realpc:' \
     || die "Prebuilt module has no realpc marker; refusing installation"
 

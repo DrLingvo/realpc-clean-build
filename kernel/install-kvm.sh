@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Install the kvm.ko built by build-kvm.sh, with compatibility checks, a backup and a revert.
 # EXPERIMENTAL: this replaces kvm.ko for the WHOLE HOST. Stop all VMs first.
+# Version: 1.1.0  (bump on every change to this script)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 KREL=$(uname -r)
@@ -55,7 +56,9 @@ new_vm="$(modinfo -F vermagic "$mod")"
 cur_vm="$(modinfo -F vermagic "$target" 2>/dev/null || true)"
 echo "new vermagic: $new_vm"; echo "cur vermagic: ${cur_vm:-<unknown>}"
 if [ -n "$cur_vm" ] && [ "$new_vm" != "$cur_vm" ]; then
-  echo "REFUSING: vermagic differs from the installed kvm.ko" >&2; exit 1
+  # Another build's kvm.ko may already be installed; replacing it is the point. The only hard
+  # requirement is that the new module matches the running kernel, enforced right below.
+  echo "WARNING: installed kvm.ko vermagic ($cur_vm) differs; replacing it with $new_vm" >&2
 fi
 case "$new_vm" in "$KREL"*) : ;; *) echo "REFUSING: wrong kernel release" >&2; exit 1 ;; esac
 if mokutil --sb-state 2>/dev/null | grep -qi enabled; then

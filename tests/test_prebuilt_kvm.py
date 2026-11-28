@@ -17,7 +17,7 @@ class PrebuiltKvmRecipeTests(unittest.TestCase):
         self.assertIn('if [[ "$KVM_BUILD" == 1 ]]; then build_install_module; else prebuilt_install_module; fi', setup)
         self.assertIn('if [[ "$KVM_BUILD" == 1 ]]; then\n    local free;', setup)
 
-    def test_prebuilt_identity_is_fail_closed(self):
+    def test_prebuilt_abi_is_fail_closed(self):
         setup = self.read("deploy/realpc-setup.sh")
         for marker in (
             'REALPC_CONFIG_SHA256',
@@ -28,8 +28,20 @@ class PrebuiltKvmRecipeTests(unittest.TestCase):
             'rerun with --kvm-build',
         ):
             self.assertIn(marker, setup)
-        self.assertIn('[[ "$new_vm" == "$current_vm" ]]', setup)
         self.assertIn('verify_prebuilt_module "$WORKDIR/$kvm_asset" "$WORKDIR/$kvm_info"', setup)
+
+    def test_foreign_installed_kvm_is_replaced_not_refused(self):
+        # A kvm.ko from another build (different vermagic) already on the host must NOT block
+        # installation: the running-kernel + config/Module.symvers ABI hashes are the safety
+        # gate, so a mismatch against the installed module is a warning and we replace it.
+        setup = self.read("deploy/realpc-setup.sh")
+        self.assertIn('[[ "$new_vm" == "$current_vm" ]]', setup)
+        self.assertNotIn('die "Prebuilt KVM vermagic differs from the installed kvm.ko"', setup)
+        # The running-kernel vermagic check and ABI hashes still fail closed.
+        self.assertIn('does not match running kernel', setup)
+        installer = self.read("kernel/install-kvm.sh")
+        self.assertNotIn('REFUSING: vermagic differs from the installed kvm.ko', installer)
+        self.assertIn('REFUSING: wrong kernel release', installer)
 
     def test_ci_pins_signed_kernel_packages_and_host_abi_hashes(self):
         ci = self.read("ci/container-kvm.sh")
