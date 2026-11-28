@@ -30,6 +30,17 @@ class PrebuiltKvmRecipeTests(unittest.TestCase):
             self.assertIn(marker, setup)
         self.assertIn('verify_prebuilt_module "$WORKDIR/$kvm_asset" "$WORKDIR/$kvm_info"', setup)
 
+    def test_prebuilt_path_installs_running_kernel_headers_before_abi_check(self):
+        # A host without the running kernel's headers has no Module.symvers; the installer
+        # must fetch the matching headers (not skip the ABI check) before verifying.
+        setup = self.read("deploy/realpc-setup.sh")
+        self.assertIn("ensure_running_kernel_build_tree", setup)
+        self.assertIn("proxmox-headers-$rel", setup)
+        prebuilt = setup.split("prebuilt_install_module()", 1)[1]
+        body = prebuilt.split("}", 1)[0]
+        self.assertLess(body.index("ensure_running_kernel_build_tree"),
+                        body.index("verify_prebuilt_assets"))
+
     def test_foreign_installed_kvm_is_replaced_not_refused(self):
         # A kvm.ko from another build (different vermagic) already on the host must NOT block
         # installation: the running-kernel + config/Module.symvers ABI hashes are the safety

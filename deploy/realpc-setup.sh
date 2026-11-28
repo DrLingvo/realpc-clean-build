@@ -2,7 +2,7 @@
 ###############################################################################
 # realpc-setup.sh - install and update the open realpc build on Proxmox VE 9.
 # Repository: DrLingvo/realpc-clean-build
-# Script-Version: 1.1.0  (bump on every change to this script)
+# Script-Version: 1.2.0  (bump on every change to this script)
 #
 # Modes: check | normal | strong | update | configvm | rollback
 #   normal   Install QEMU with host-sensors, OVMF and ACPI files.
@@ -782,10 +782,29 @@ build_install_module(){
   install_module_file "$rel" "$built"
 }
 
+ensure_running_kernel_build_tree(){
+  # The prebuilt-module ABI check compares the running kernel's Module.symvers against the
+  # hash the module was built with. On a host without the kernel headers installed, that file
+  # is absent. Install the headers for the RUNNING kernel so the check can run; we do not skip
+  # the check. If the matching headers cannot be obtained, fail with --kvm-build guidance.
+  local rel symvers
+  rel="$(uname -r)"
+  symvers="${REALPC_MODULE_SYMVERS:-/lib/modules/$rel/build/Module.symvers}"
+  [[ -s "$symvers" ]] && return 0
+  info "Running-kernel build tree is missing ($symvers); installing headers for $rel"
+  apt-get update >/dev/null 2>&1 || true
+  apt-get install -y "proxmox-headers-$rel" >/dev/null 2>&1 \
+    || apt-get install -y "pve-headers-$rel" >/dev/null 2>&1 || true
+  [[ -s "$symvers" ]] \
+    || die "Could not obtain $symvers (tried headers for $rel). Install the matching kernel headers, or rerun with --kvm-build."
+  ok "Installed kernel headers for $rel"
+}
+
 prebuilt_install_module(){
   local rel kvm_asset kvm_info built
   rel="$(uname -r)"; kvm_asset="$(prebuilt_kvm_asset "$rel")"
   kvm_info="$(prebuilt_kvm_info_asset "$rel")"
+  ensure_running_kernel_build_tree
   verify_prebuilt_assets
   warn "Installing the verified prebuilt kvm.ko is EXPERIMENTAL and affects the whole host."
   prepare_kernel_tools
