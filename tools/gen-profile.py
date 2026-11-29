@@ -406,7 +406,7 @@ def detect_host_caches():
 
 
 def gen(platform, kind, host_sensors, pmu=True, tsc_pin=False, host_vendor="unknown",
-        cpu_source="host", host_cpu_model=None, cpu_model=None, chipset_map=None):
+        cpu_source="host", host_cpu_model=None, cpu_model=None, chipset_map=None, cloak=True):
     p = PLATFORMS[platform]
     if host_vendor != "unknown" and host_vendor != platform_vendor(platform):
         raise ValueError(f"platform {platform} does not match {host_vendor} host CPU")
@@ -482,6 +482,10 @@ def gen(platform, kind, host_sensors, pmu=True, tsc_pin=False, host_vendor="unkn
         cpu_opts.append(f"tsc-frequency={tsc_hz}")
     if host_sensors and host_vendor == "intel":
         cpu_opts.append("host-sensors=on")
+    # realpc-cloak: the dedicated per-VM opt-in. The patched kvm.ko applies anti-detection only
+    # to VMs carrying this marker, so a host with the module loaded leaves normal VMs untouched.
+    if cloak:
+        cpu_opts.append("realpc-cloak=on")
     family = "Notebook" if p["chassis"] == 10 else ("Server" if p["chassis"] == 23 else "Desktop")
     args = (
         "-cpu " + ",".join(cpu_opts) + " "
@@ -537,6 +541,8 @@ def main():
     ap.add_argument("--vmid", help="stable VM identifier recorded in profile.conf")
     ap.add_argument("--out", default=".")
     ap.add_argument("--host-sensors", type=int, choices=[0, 1], default=1)
+    ap.add_argument("--cloak", type=int, choices=[0, 1], default=1,
+                    help="emit the realpc-cloak marker so the patched kvm.ko cloaks only this VM")
     ap.add_argument("--host-vendor", choices=["auto", "intel", "amd", "unknown"], default="auto",
                     help="real host CPU vendor; auto reads /proc/cpuinfo and prevents a "
                          "profile for the other vendor")
@@ -588,7 +594,8 @@ def main():
     env, args, summary, (mem_type, mem_form), tsc_pinned = gen(
         platform, a.kind, a.host_sensors, pmu=bool(a.pmu), tsc_pin=bool(a.tsc_pin),
         host_vendor=host_vendor, cpu_source=a.cpu_source,
-        host_cpu_model=host_cpu_model, cpu_model=a.cpu_model, chipset_map=chipset_map)
+        host_cpu_model=host_cpu_model, cpu_model=a.cpu_model, chipset_map=chipset_map,
+        cloak=bool(a.cloak))
 
     import os
     os.makedirs(a.out, exist_ok=True)

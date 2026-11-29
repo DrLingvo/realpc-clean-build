@@ -18,6 +18,8 @@ int kvm_emulate_hypercall(struct kvm_vcpu *vcpu)
 {
 	if (kvm_xen_hypercall_enabled(vcpu->kvm))
 		return kvm_xen_hypercall(vcpu);
+	if (kvm_hv_hypercall_enabled(vcpu))
+		return kvm_hv_hypercall(vcpu);
 	return 0;
 }
 
@@ -27,6 +29,11 @@ static int emulator_fix_hypercall(struct x86_emulate_ctxt *ctxt)
 		return X86EMUL_PROPAGATE_FAULT;
 	}
 	return X86EMUL_CONTINUE;
+}
+
+void kvm_arch_destroy_vm(struct kvm *kvm)
+{
+	kvm_free_vcpus(kvm);
 }
 
 int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
@@ -79,28 +86,42 @@ class InjectorTest(unittest.TestCase):
             cpuid = cpuid_path.read_text(encoding="utf-8") if cpuid_path.exists() else ""
             return proc, path.read_text(encoding="utf-8"), cpuid
 
-    def test_antidetect_replaces_only_native_hypercall_paths(self):
+    def test_antidetect_gates_every_behavior_on_the_cloak_registry(self):
         proc, patched, cpuid = self.run_patch(ANTIDETECT, X86_FIXTURE)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        # Per-VM registry + helpers, and teardown cleanup.
+        for sym in ("realpc_cloak_vms", "bool realpc_is_cloaked(struct kvm *kvm)",
+                    "void realpc_set_cloaked(struct kvm *kvm)",
+                    "void realpc_clear_cloaked(struct kvm *kvm)"):
+            self.assertIn(sym, patched)
+        self.assertIn("realpc_clear_cloaked(kvm);", patched)  # in kvm_arch_destroy_vm
+        # Hypercall #UD only for a cloaked VM; stock Xen/Hyper-V paths preserved.
         self.assertIn("kvm_xen_hypercall(vcpu)", patched)
         self.assertIn("kvm_hv_hypercall(vcpu)", patched)
+        self.assertIn("realpc_is_cloaked(vcpu->kvm) &&", patched)
         self.assertIn("kvm_queue_exception(vcpu, UD_VECTOR)", patched)
+        self.assertIn("realpc_is_cloaked(emul_to_vcpu(ctxt)->kvm)", patched)
         self.assertIn("ctxt->exception.vector = UD_VECTOR", patched)
         self.assertIn('MODULE_INFO(realpc, "antidetect")', patched)
-        self.assertNotIn("return X86EMUL_CONTINUE", patched)
-        self.assertIn("realpc_clear_hypervisor_bit", cpuid)
-        self.assertIn("best = kvm_find_cpuid_entry(vcpu, 1);", cpuid)
+        # Non-cloaked guests keep the stock native paths (we insert, not replace).
+        self.assertIn("return X86EMUL_CONTINUE", patched)
+        # MSR #GP gated on cloak + guest-only.
+        self.assertIn("realpc_kvm_msr_gp", patched)
+        self.assertIn("realpc_is_cloaked(vcpu->kvm) &&", patched)
+        self.assertIn("msr_info->index >= 0x4b564d00", patched)
+        self.assertIn("msr_info->index <= 0x4b564d08", patched)
+        self.assertIn("!msr_info->host_initiated", patched)
+        self.assertLess(patched.index("realpc_kvm_msr_gp"), patched.index("switch (msr_info->index)"))
+        # cpuid.c: detect+strip the marker, then hide only when cloaked.
+        self.assertIn("realpc_cloak_marker", cpuid)
+        self.assertIn("entry->function == 0x4F4C5043", cpuid)
+        self.assertIn("realpc_set_cloaked(vcpu->kvm);", cpuid)
+        self.assertIn("if (realpc_is_cloaked(vcpu->kvm)) {", cpuid)
         self.assertIn("best->ecx &= ~BIT(31);", cpuid)
         self.assertIn("entry->function == KVM_CPUID_SIGNATURE", cpuid)
         self.assertIn("entry->function == KVM_CPUID_FEATURES", cpuid)
-        self.assertIn("memset(entry, 0, sizeof(*entry));", cpuid)
-        self.assertLess(cpuid.index("realpc_clear_hypervisor_bit"), cpuid.index("memset("))
-        self.assertIn("realpc_kvm_msr_gp", patched)
-        self.assertIn("msr_info->index >= 0x4b564d00", patched)
-        self.assertIn("msr_info->index <= 0x4b564d08", patched)
-        # Only the guest faults; host-initiated reads (QEMU state save) are served.
-        self.assertIn("!msr_info->host_initiated", patched)
-        self.assertLess(patched.index("realpc_kvm_msr_gp"), patched.index("switch (msr_info->index)"))
+        # The marker is detected before the gated hiding runs.
+        self.assertLess(cpuid.index("realpc_cloak_marker"), cpuid.index("best->ecx &= ~BIT(31);"))
 
     def test_antidetect_supports_legacy_msr_handler(self):
         legacy = X86_FIXTURE.replace(
@@ -126,7 +147,7 @@ class InjectorTest(unittest.TestCase):
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         self.assertEqual(patched, again)
         self.assertEqual(cpuid, cpuid_again)
-        self.assertEqual(cpuid_again.count("realpc_clear_hypervisor_bit"), 1)
+        self.assertEqual(cpuid_again.count("realpc_cloak_marker"), 1)
 
     def test_antidetect_failure_does_not_write_partial_patch(self):
         broken = X86_FIXTURE.replace(

@@ -2,7 +2,7 @@
 ###############################################################################
 # realpc-setup.sh - install and update the open realpc build on Proxmox VE 9.
 # Repository: DrLingvo/realpc-clean-build
-# Script-Version: 1.7.0  (bump on every change to this script)
+# Script-Version: 1.8.0  (bump on every change to this script)
 #
 # Modes: check | normal | strong | update | configvm | rollback
 #   normal   Install QEMU with host-sensors, OVMF and ACPI files.
@@ -40,6 +40,8 @@ CFG_ALLOW_FOREIGN_PKG=1                   # 1: replace a foreign custom pve-qemu
                                           #    0: refuse unless the exact package can be backed up
 CFG_HOST_SENSORS=1                        # configvm: 1 = expose host thermal/RAPL sensors; 0 = off
 CFG_PMU=1                                 # configvm: 1 = expose the vPMU; 0 = off
+CFG_CLOAK=1                               # configvm: 1 = mark this VM for the patched kvm.ko
+                                          #   (per-VM anti-detect); 0 = leave it a normal guest
 
 CFG_AML=(ssdt.aml wsmt.aml)
 CFG_KERNEL_ASSET="realpc-kernel-tools.tar.gz"
@@ -52,7 +54,7 @@ CFG_SOURCE_ASSET="SOURCE-COMMIT"
 
 set -uo pipefail
 
-SCRIPT_VERSION="1.7.0"  # shown at startup; bump on every change to this script
+SCRIPT_VERSION="1.8.0"  # shown at startup; bump on every change to this script
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SELF_NAME%.*}"
@@ -61,7 +63,7 @@ REPO="$CFG_REPO"; MODE="$CFG_MODE"; RELEASE="$CFG_RELEASE"; WORKDIR="$CFG_WORKDI
 DOWNLOAD="$CFG_DOWNLOAD"; LOG="$CFG_LOG"; LOGFILE="$CFG_LOGFILE"; VMID="$CFG_VMID"
 YES="$CFG_YES"; CPU_MODEL=""; HOST_SOCKET=""; KSRC="$CFG_KSRC"; KVM_BUILD="$CFG_KVM_BUILD"
 SKIP_DISK_SIZE="$CFG_SKIP_DISK_SIZE"; ALLOW_FOREIGN_PKG="$CFG_ALLOW_FOREIGN_PKG"
-HOST_SENSORS="$CFG_HOST_SENSORS"; PMU_ON="$CFG_PMU"
+HOST_SENSORS="$CFG_HOST_SENSORS"; PMU_ON="$CFG_PMU"; CLOAK="$CFG_CLOAK"
 
 usage(){
   cat <<'EOF'
@@ -953,7 +955,7 @@ generate_host_profile(){
   [[ -n "$HOST_SOCKET" ]] && socket_opts=(--socket "$HOST_SOCKET")
   python3 "$tools_dir/gen-profile.py" --cpu-source host --host-vendor "$(cpu_vendor)" \
     --vmid "$id" --seed "$id" --out "$profile_dir" \
-    --host-sensors "$HOST_SENSORS" --pmu "$PMU_ON" "${socket_opts[@]}" >/dev/null
+    --host-sensors "$HOST_SENSORS" --pmu "$PMU_ON" --cloak "$CLOAK" "${socket_opts[@]}" >/dev/null
 }
 
 # CONFIGVM: a separate explicit operation; update never calls this function.

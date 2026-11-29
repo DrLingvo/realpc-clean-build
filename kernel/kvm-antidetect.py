@@ -5,26 +5,27 @@ The author ships a modified kvm.ko only as a binary (no source). Its published s
 describe what it does:
     emulate_hypercall ... return UD_VECTOR
     fix_hypercall     ... return UD_VECTOR
-This script re-implements those two behaviors in the kernel's own KVM source, so you can
-build the module yourself and never load the author's unverifiable binary.
+This script re-implements those behaviors in the kernel's own KVM source, so you can build
+the module yourself and never load the author's unverifiable binary.
 
-Effect: a guest's VMCALL/VMMCALL (the native KVM paravirt hypercall) raises #UD, as it
-would on bare metal, instead of being serviced. Xen and Hyper-V hypercall paths are left
-intact, matching the author's setup (which keeps Hyper-V enlightenments with a spoofed
-vendor id). The murky per-vendor "do_singlestep"/"emulated_exception" tweaks seen in the
-binary are NOT reproduced: their intent is unclear and they are riskier than they are worth
-on an Intel host.
-
-WHOLE-HOST EFFECT: kvm.ko is global. With this module loaded, EVERY guest on the host loses
-the native KVM paravirt hypercall (kvm-clock, PV EOI, PV spinlocks, async page faults still
-work only where they don't go through the hypercall). Use on a host dedicated to these VMs.
+PER-VM GATING (realpc-cloak): kvm.ko is loaded host-wide, but every anti-detection behavior
+here is applied ONLY to a VM that opted in. The opt-in is a dedicated marker CPUID leaf
+(function 0x4F4C5043, eax 0x52504331 = "RPC1") that our patched QEMU adds when the per-VM
+property `realpc-cloak=on` is set (configvm's CFG_CLOAK). kvm.ko records that VM in a small
+registry, strips the marker so the guest never sees it, and then applies: native KVM
+hypercall -> #UD, KVM paravirt MSRs -> #GP (guest only), and clears the hypervisor CPUID bit
+and KVM signature/feature leaves. A VM WITHOUT the marker (normal guests, macOS) is left on
+stock KVM. This is NOT a general flag like hypervisor=off: only our QEMU sets the marker.
 
 usage: kvm-antidetect.py path/to/arch/x86/kvm/x86.c
-Edits the file in place. Idempotent (refuses if already patched).
+Edits x86.c and the sibling cpuid.c in place. Idempotent (refuses if already patched).
 """
 import re
 import sys
 from pathlib import Path
+
+MARKER_FUNCTION = "0x4F4C5043"
+MARKER_EAX = "0x52504331"
 
 path = sys.argv[1]
 src = open(path).read()
@@ -36,8 +37,8 @@ original_cpuid = cpuid
 already_patched = "realpc anti-detection" in src
 
 
-def replace_body(text, signature, new_body, label):
-    """Replace the { ... } body of the function whose definition starts with `signature`.
+def find_body_open_brace(text, signature):
+    """Return the index of the opening brace of the DEFINITION of `signature`.
 
     Skips a forward declaration (`signature;`): only the definition is followed by `{`.
     """
@@ -46,76 +47,135 @@ def replace_body(text, signature, new_body, label):
         i = text.index(signature, pos)
         after = text[i + len(signature):]
         m = re.match(r"\s*", after)
-        nxt = after[m.end():m.end() + 1]
-        if nxt == "{":
-            break
-        pos = i + len(signature)  # declaration or a mention; keep looking
-    brace = text.index("{", i)
-    depth = 0
-    j = brace
-    while j < len(text):
-        if text[j] == "{":
-            depth += 1
-        elif text[j] == "}":
-            depth -= 1
-            if depth == 0:
-                break
-        j += 1
-    assert depth == 0, f"unbalanced braces for {label}"
-    print(f"patched {label}")
-    return text[:brace] + "{\n" + new_body + "}" + text[j + 1:]
+        if after[m.end():m.end() + 1] == "{":
+            return text.index("{", i)
+        pos = i + len(signature)
 
 
-# 1. kvm_emulate_hypercall: keep Xen/Hyper-V paths, raise #UD for the native KVM hypercall.
+def insert_at_body_start(text, signature, code, label):
+    """Insert `code` immediately after the opening brace of `signature`'s definition."""
+    brace = find_body_open_brace(text, signature)
+    print(f"gated {label}")
+    return text[:brace + 1] + "\n" + code + text[brace + 1:]
+
+
+# The per-VM cloak registry and its helpers live in x86.c (non-static), so cpuid.c can call
+# them via an extern declaration; kvm.ko links both translation units into one module.
+REGISTRY = """
+/* realpc anti-detection: per-VM cloak registry. A VM is cloaked only when its QEMU added the
+ * realpc-cloak marker CPUID leaf (see cpuid.c). Every anti-detection behavior is gated on
+ * this, so guests that did not opt in (normal VMs, macOS) run on stock KVM. */
+static DEFINE_SPINLOCK(realpc_cloak_lock);
+static struct kvm *realpc_cloak_vms[64];
+
+bool realpc_is_cloaked(struct kvm *kvm)
+{
+\tint i;
+\tbool found = false;
+\tunsigned long flags;
+
+\tspin_lock_irqsave(&realpc_cloak_lock, flags);
+\tfor (i = 0; i < 64; i++)
+\t\tif (realpc_cloak_vms[i] == kvm) {
+\t\t\tfound = true;
+\t\t\tbreak;
+\t\t}
+\tspin_unlock_irqrestore(&realpc_cloak_lock, flags);
+\treturn found;
+}
+
+void realpc_set_cloaked(struct kvm *kvm)
+{
+\tint i, slot = -1;
+\tunsigned long flags;
+
+\tspin_lock_irqsave(&realpc_cloak_lock, flags);
+\tfor (i = 0; i < 64; i++) {
+\t\tif (realpc_cloak_vms[i] == kvm) {
+\t\t\tslot = -2;
+\t\t\tbreak;
+\t\t}
+\t\tif (!realpc_cloak_vms[i] && slot < 0)
+\t\t\tslot = i;
+\t}
+\tif (slot >= 0)
+\t\trealpc_cloak_vms[slot] = kvm;
+\tspin_unlock_irqrestore(&realpc_cloak_lock, flags);
+}
+
+void realpc_clear_cloaked(struct kvm *kvm)
+{
+\tint i;
+\tunsigned long flags;
+
+\tspin_lock_irqsave(&realpc_cloak_lock, flags);
+\tfor (i = 0; i < 64; i++)
+\t\tif (realpc_cloak_vms[i] == kvm)
+\t\t\trealpc_cloak_vms[i] = NULL;
+\tspin_unlock_irqrestore(&realpc_cloak_lock, flags);
+}
+
+"""
+
 if already_patched:
     print("already patched:", path)
 else:
-    src = replace_body(
+    # Registry helpers, placed on the line where the first patched function is defined.
+    _sig = "int kvm_emulate_hypercall(struct kvm_vcpu *vcpu)"
+    _def_brace = find_body_open_brace(src, _sig)
+    _def_sig = src.rindex(_sig, 0, _def_brace)       # the definition (skip any forward decl)
+    _def_start = src.rfind("\n", 0, _def_sig) + 1    # 0 when the definition starts the file
+    src = src[:_def_start] + REGISTRY + src[_def_start:]
+
+    # 1. kvm_emulate_hypercall: for a cloaked VM with no Xen/Hyper-V hypercall, the native KVM
+    #    hypercall raises #UD (bare metal). Non-cloaked VMs keep the stock native hypercall.
+    src = insert_at_body_start(
         src,
         "int kvm_emulate_hypercall(struct kvm_vcpu *vcpu)",
-        """\tif (kvm_xen_hypercall_enabled(vcpu->kvm))
-    \t\treturn kvm_xen_hypercall(vcpu);
-
-    \tif (kvm_hv_hypercall_enabled(vcpu))
-    \t\treturn kvm_hv_hypercall(vcpu);
-
-    \t/* realpc anti-detection: no native KVM hypercall interface (bare-metal look) */
-    \tkvm_queue_exception(vcpu, UD_VECTOR);
-    \treturn 1;
-    """,
+        """\t/* realpc anti-detection: no native KVM hypercall for a cloaked guest (bare-metal look);
+\t * Xen/Hyper-V paths are left to the stock code below. */
+\tif (realpc_is_cloaked(vcpu->kvm) &&
+\t    !kvm_xen_hypercall_enabled(vcpu->kvm) &&
+\t    !kvm_hv_hypercall_enabled(vcpu)) {
+\t\tkvm_queue_exception(vcpu, UD_VECTOR);
+\t\treturn 1;
+\t}
+""",
         "kvm_emulate_hypercall",
     )
 
-    # 2. emulator_fix_hypercall: always synthesize #UD instead of patching VMCALL<->VMMCALL.
-    src = replace_body(
+    # 2. emulator_fix_hypercall: a cloaked guest gets #UD instead of the VMCALL<->VMMCALL patch.
+    src = insert_at_body_start(
         src,
         "static int emulator_fix_hypercall(struct x86_emulate_ctxt *ctxt)",
-        """\t/* realpc anti-detection: always synthesize #UD, never patch the insn */
-    \tctxt->exception.error_code_valid = false;
-    \tctxt->exception.vector = UD_VECTOR;
-    \tctxt->have_exception = true;
-    \treturn X86EMUL_PROPAGATE_FAULT;
-    """,
+        """\t/* realpc anti-detection: synthesize #UD for a cloaked guest, never patch the insn. */
+\tif (realpc_is_cloaked(emul_to_vcpu(ctxt)->kvm)) {
+\t\tctxt->exception.error_code_valid = false;
+\t\tctxt->exception.vector = UD_VECTOR;
+\t\tctxt->have_exception = true;
+\t\treturn X86EMUL_PROPAGATE_FAULT;
+\t}
+""",
         "emulator_fix_hypercall",
     )
 
-    # 3. The native hypercall replacement leaves this helper unused under -Werror.
-    src = src.replace(
-        "static int complete_hypercall_exit(struct kvm_vcpu *vcpu)",
-        "static int __maybe_unused complete_hypercall_exit(struct kvm_vcpu *vcpu)",
-        1,
+    # 3. kvm_arch_destroy_vm: drop the VM from the cloak registry so a reused struct kvm pointer
+    #    cannot be mistaken for a cloaked VM.
+    src = insert_at_body_start(
+        src,
+        "void kvm_arch_destroy_vm(struct kvm *kvm)",
+        "\trealpc_clear_cloaked(kvm);\n",
+        "kvm_arch_destroy_vm",
     )
 
-    # 4. A verifiable marker in the module metadata, so tools can confirm the running kvm.ko is
-    #    this build:  modinfo kvm | grep realpc   ->   realpc: antidetect
+    # 4. A verifiable marker in the module metadata:  modinfo kvm | grep realpc
     if "MODULE_INFO(realpc" not in src:
         src = src.rstrip() + '\n\nMODULE_INFO(realpc, "antidetect");\n'
 
 
-# 5. Make the architectural KVM MSRs unavailable. Returning 1 from the common MSR
-# handler injects #GP. Linux 7.0 renamed the old static kvm_get_msr handler to
-# kvm_get_msr_common; accept only these two exact definitions, never a fuzzy anchor.
-# This is deliberately outside kvm_emulate_cpuid: the established timing path is unchanged.
+# 5. Make the architectural KVM MSRs unavailable to a CLOAKED guest. Returning 1 injects #GP.
+# Host-initiated reads (QEMU state save/restore) are always served. Linux 7.0 renamed the old
+# static kvm_get_msr handler to kvm_get_msr_common; accept only these two exact definitions.
 if "realpc_kvm_msr_gp" not in src:
     signatures = (
         "int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)",
@@ -132,19 +192,21 @@ if "realpc_kvm_msr_gp" not in src:
     if brace < 0:
         raise SystemExit("Cannot find KVM MSR handler body")
     patch = """
-\t/* realpc_kvm_msr_gp: a GUEST RDMSR of KVM MSRs raises #GP (bare metal has no such MSRs).
-\t * Host-initiated reads from QEMU (KVM_GET_MSRS for state save/restore) must still be
-\t * served, or QEMU aborts on start/migration with a kvm_get_msrs assertion. */
-\tif (!msr_info->host_initiated &&
+\t/* realpc_kvm_msr_gp: a cloaked GUEST's RDMSR of KVM MSRs raises #GP (bare metal has no such
+\t * MSRs). Host-initiated reads from QEMU (KVM_GET_MSRS for state save/restore) are served, or
+\t * QEMU aborts on start/migration with a kvm_get_msrs assertion. */
+\tif (realpc_is_cloaked(vcpu->kvm) &&
+\t    !msr_info->host_initiated &&
 \t    msr_info->index >= 0x4b564d00 &&
 \t    msr_info->index <= 0x4b564d08)
 \t\treturn 1;
 """
     src = src[:brace + 1] + patch + src[brace + 1:]
 
-# 6. Clear the architectural hypervisor bit and KVM paravirt leaves when userspace installs
-# the vCPU CPUID. This runs during setup, not in the CPUID VM-exit/timing path.
-if "realpc_clear_hypervisor_bit" not in cpuid:
+# 6. In cpuid.c: detect the QEMU realpc-cloak marker, record the VM, strip the marker, and for a
+# cloaked VM clear the hypervisor bit and the KVM signature/feature leaves. Non-cloaked VMs are
+# untouched. This runs when userspace installs the vCPU CPUID, not in the timing path.
+if "realpc_cloak_marker" not in cpuid:
     signature = "void kvm_vcpu_after_set_cpuid(struct kvm_vcpu *vcpu)"
     function_pos = cpuid.find(signature)
     if function_pos < 0:
@@ -153,24 +215,41 @@ if "realpc_clear_hypervisor_bit" not in cpuid:
     anchor_pos = cpuid.find(anchor, function_pos)
     if anchor_pos < 0:
         raise SystemExit("Cannot find kvm_vcpu_after_set_cpuid initialization anchor")
-    patch = """\t/* realpc_clear_hypervisor_bit: CPUID.1:ECX[31] is clear on bare metal. */
-\tbest = kvm_find_cpuid_entry(vcpu, 1);
-\tif (best)
-\t\tbest->ecx &= ~BIT(31);
-
-\t/* realpc_hide_kvm_cpuid: no KVM signature or PV feature bits. */
-\tfor (i = 0; i < vcpu->arch.cpuid_nent; i++) {
-\t\tentry = &vcpu->arch.cpuid_entries[i];
-\t\tif (entry->function == KVM_CPUID_SIGNATURE ||
-\t\t    entry->function == KVM_CPUID_FEATURES)
-\t\t\tmemset(entry, 0, sizeof(*entry));
-\t}
-
-"""
+    patch = (
+        "\t/* realpc_cloak_marker: QEMU adds CPUID leaf " + MARKER_FUNCTION + " (eax " + MARKER_EAX
+        + ") only when\n"
+        "\t * the per-VM realpc-cloak property is set. Record the VM, then strip the marker so the\n"
+        "\t * guest never sees it. */\n"
+        "\textern void realpc_set_cloaked(struct kvm *kvm);\n"
+        "\textern bool realpc_is_cloaked(struct kvm *kvm);\n"
+        "\tfor (i = 0; i < vcpu->arch.cpuid_nent; i++) {\n"
+        "\t\tentry = &vcpu->arch.cpuid_entries[i];\n"
+        "\t\tif (entry->function == " + MARKER_FUNCTION + " && entry->eax == " + MARKER_EAX + ") {\n"
+        "\t\t\trealpc_set_cloaked(vcpu->kvm);\n"
+        "\t\t\tmemset(entry, 0, sizeof(*entry));\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\n"
+        "\tif (realpc_is_cloaked(vcpu->kvm)) {\n"
+        "\t\t/* CPUID.1:ECX[31] is clear on bare metal. */\n"
+        "\t\tbest = kvm_find_cpuid_entry(vcpu, 1);\n"
+        "\t\tif (best)\n"
+        "\t\t\tbest->ecx &= ~BIT(31);\n"
+        "\n"
+        "\t\t/* no KVM signature or PV feature bits. */\n"
+        "\t\tfor (i = 0; i < vcpu->arch.cpuid_nent; i++) {\n"
+        "\t\t\tentry = &vcpu->arch.cpuid_entries[i];\n"
+        "\t\t\tif (entry->function == KVM_CPUID_SIGNATURE ||\n"
+        "\t\t\t    entry->function == KVM_CPUID_FEATURES)\n"
+        "\t\t\t\tmemset(entry, 0, sizeof(*entry));\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\n"
+    )
     cpuid = cpuid[:anchor_pos] + patch + cpuid[anchor_pos:]
 
-# Validate and prepare both files before writing either one. A missing anchor must not leave
-# a half-patched kernel tree that a later retry could mistake for a complete injection.
+# Validate and prepare both files before writing either one. A missing anchor must not leave a
+# half-patched kernel tree that a later retry could mistake for a complete injection.
 if src != original_src:
     open(path, "w").write(src)
     print("done:", path)

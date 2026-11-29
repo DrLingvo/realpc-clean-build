@@ -668,9 +668,9 @@ grep -q 'out/kvm.ko"' "$ROOT/kernel/build-kvm.sh"
 kdir="$TMP/kernel-fixture/arch/x86/kvm"
 mkdir -p "$kdir"
 cat > "$kdir/x86.c" <<'C'
-static int complete_hypercall_exit(struct kvm_vcpu *vcpu) { return 0; }
 int kvm_emulate_hypercall(struct kvm_vcpu *vcpu) { return 0; }
 static int emulator_fix_hypercall(struct x86_emulate_ctxt *ctxt) { return 0; }
+void kvm_arch_destroy_vm(struct kvm *kvm) { }
 int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info) { return 0; }
 C
 cat > "$kdir/cpuid.c" <<'C'
@@ -685,11 +685,12 @@ void kvm_vcpu_after_set_cpuid(struct kvm_vcpu *vcpu)
 C
 python3 "$ROOT/kernel/kvm-antidetect.py" "$kdir/x86.c" >/dev/null
 python3 "$ROOT/kernel/kvm-antidetect.py" "$kdir/x86.c" >/dev/null
-grep -q '__maybe_unused complete_hypercall_exit' "$kdir/x86.c"
-grep -q 'realpc_clear_hypervisor_bit' "$kdir/cpuid.c"
+grep -q 'realpc_cloak_vms' "$kdir/x86.c"
+grep -q 'realpc_clear_cloaked(kvm)' "$kdir/x86.c"
+grep -q 'realpc_cloak_marker' "$kdir/cpuid.c"
 grep -q 'best = kvm_find_cpuid_entry(vcpu, 1)' "$kdir/cpuid.c"
 grep -q 'ecx &= ~BIT(31)' "$kdir/cpuid.c"
-[[ $(grep -c 'realpc_clear_hypervisor_bit' "$kdir/cpuid.c") == 1 ]]
+[[ $(grep -c 'realpc_cloak_marker' "$kdir/cpuid.c") == 1 ]]
 echo "kernel build/injector tests: PASS"
 
 # host-tools contract v1: locking, ordered fragments, vGPU preservation,
