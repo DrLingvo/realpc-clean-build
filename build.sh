@@ -124,6 +124,13 @@ if [ "$HOST_SENSORS" = 1 ]; then
   grep -qx host-sensors "$flags" || { echo "could not register host-sensors in $flags" >&2; exit 1; }
 fi
 
+# The realpc-cloak -cpu property is a new entry in the same list. realpc-cloak.sh is always
+# applied (the opt-in is activated per VM via -cpu), so register it unconditionally. The parser
+# emits it right after rdtscp, so insert it there to keep the packaging diff order-exact.
+flags="$WORK/pve-qemu/debian/recognized-CPUID-flags-x86_64"
+grep -qx realpc-cloak "$flags" || sed -i '/^rdtscp$/a realpc-cloak' "$flags"
+grep -qx realpc-cloak "$flags" || { echo "could not register realpc-cloak in $flags" >&2; exit 1; }
+
 log "Building pve-qemu-kvm"
 make -C "$WORK/pve-qemu" deb
 cp "$WORK"/pve-qemu/pve-qemu-kvm_*.deb "$OUT/"

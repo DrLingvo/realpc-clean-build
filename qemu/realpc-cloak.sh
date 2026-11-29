@@ -9,7 +9,7 @@
 # Anchored on stock QEMU lines so it applies whether or not host-sensors.patch ran. Every edit
 # is verified: a missing anchor stops the build.
 #
-# Version: 1.1.0
+# Version: 1.0.0
 set -euo pipefail
 
 S() {
@@ -29,10 +29,8 @@ S 's/    DEFINE_PROP_BOOL("lmce", X86CPU, enable_lmce, false),/    DEFINE_PROP_B
 # 3. Append the marker CPUID entry just before the entry count is finalized.
 S 's/    cpuid_data.cpuid.nent = cpuid_i;/    if (cpu->realpc_cloak) {\n        c = \&cpuid_data.entries[cpuid_i++];\n        memset(c, 0, sizeof(*c));\n        c->function = 0x4F4C5043;\n        c->eax = 0x52504331;\n    }\n    cpuid_data.cpuid.nent = cpuid_i;/' target/i386/kvm/kvm.c
 
-# 4. pve-qemu's packaging (debian/rules "install") dumps the built qemu-system-x86_64's recognized
-#    CPU flags with parse-cpu-flags.pl and `diff -u`s them against a committed expected list. Our
-#    new -cpu property shows up in that dump, so without this the diff aborts the build. Add it to
-#    the expected file in the same sorted position the parser emits it: immediately after rdtscp.
-S 's/^rdtscp$/rdtscp\nrealpc-cloak/' debian/recognized-CPUID-flags-x86_64
+# Note: the new -cpu property must also be registered in pve-qemu's expected CPU-flag list
+# (debian/recognized-CPUID-flags-x86_64) or the packaging diff aborts. That file lives in the
+# pve-qemu package root, not this QEMU submodule, so build.sh handles it (next to host-sensors).
 
 echo "realpc-cloak.sh: applied"
