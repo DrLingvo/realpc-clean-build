@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Render a coherent Strong-real PVE main section without touching snapshots."""
-__version__ = "1.4.0"  # bump on every change to this script
+__version__ = "1.5.0"  # bump on every change to this script
 import argparse
 import importlib.util
 import json
@@ -178,12 +178,11 @@ def render(text, profile, sizes, acpi_dir, fragment_args="", allow_inexact=False
                 raise ValueError(f"{key} uses a Proxmox/QEMU OUI: {mac.group(1)}")
     if summary["mac"].upper()[:8] in BAD_OUIS:
         raise ValueError(f"profile MAC uses a Proxmox/QEMU OUI: {summary['mac']}")
-    net = current["net0"].split(",")
-    mac_index = next((i for i, item in enumerate(net) if item.startswith("mac=")), None)
-    if mac_index is not None:
-        net.pop(mac_index)
-    net[0] = "e1000e"
-    net.append("mac=" + summary["mac"])
+    # Proxmox net syntax is "<model>=<MAC>,bridge=...": the MAC is the model's value, not a
+    # separate "mac=" key (that fails the net schema). Replace the model/MAC token and keep
+    # the rest (bridge, firewall, ...).
+    net = [item for item in current["net0"].split(",") if not item.startswith("mac=")]
+    net[0] = "e1000e=" + summary["mac"]
     put(main, "net0", ",".join(net))
 
     disk_args = []
@@ -213,7 +212,9 @@ def render(text, profile, sizes, acpi_dir, fragment_args="", allow_inexact=False
     put(main, "cpu", "host")
     put(main, "sockets", str(topology["sockets"]))
     put(main, "cores", str(topology["cores"]))
-    put(main, "threads", str(topology["threads"]))
+    # Proxmox has no per-core "threads" config key; setting it makes qm reject the config.
+    # Present sockets x cores; SMT is not expressible in a native Proxmox VM config.
+    put(main, "threads", None)
     put(main, "vcpus", None)
     put(main, "scsihw", None)
     put(main, "smbios1", "uuid=" + summary["uuid"])

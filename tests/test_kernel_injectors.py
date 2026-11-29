@@ -98,6 +98,8 @@ class InjectorTest(unittest.TestCase):
         self.assertIn("realpc_kvm_msr_gp", patched)
         self.assertIn("msr_info->index >= 0x4b564d00", patched)
         self.assertIn("msr_info->index <= 0x4b564d08", patched)
+        # Only the guest faults; host-initiated reads (QEMU state save) are served.
+        self.assertIn("!msr_info->host_initiated", patched)
         self.assertLess(patched.index("realpc_kvm_msr_gp"), patched.index("switch (msr_info->index)"))
 
     def test_antidetect_supports_legacy_msr_handler(self):

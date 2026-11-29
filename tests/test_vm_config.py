@@ -48,7 +48,7 @@ args: snapshot-must-not-change
     def test_hygiene_sata_mac_and_snapshot_preservation(self):
         generated = profile()
         result = VM.render(self.config, generated, self.sizes, "/root/realpc", "")
-        self.assertIn("net0: e1000e,bridge=vmbr0,mac=" + generated["summary"]["mac"], result)
+        self.assertIn("net0: e1000e=" + generated["summary"]["mac"] + ",bridge=vmbr0", result)
         self.assertIn("sata0: local:100/vm-100-disk-0.qcow2", result)
         self.assertNotIn("virtio0:", result)
         self.assertNotIn("scsihw:", result)
@@ -67,7 +67,7 @@ args: snapshot-must-not-change
         topology = generated["summary"]["topology"]
         self.assertIn(f"sockets: {topology['sockets']}", result)
         self.assertIn(f"cores: {topology['cores']}", result)
-        self.assertIn(f"threads: {topology['threads']}", result)
+        self.assertNotIn("\nthreads:", result)  # not a valid Proxmox key
         self.assertIn("host-cache-info=on", result)
         self.assertIn("vmware-cpuid-freq=false", result)
         self.assertIn("smbios1: uuid=" + generated["summary"]["uuid"], result)
@@ -80,7 +80,7 @@ args: snapshot-must-not-change
         generated = profile()
         config = self.config.replace("02:F0:5D:01:02:03", "BC:24:11:7A:59:25")
         result = VM.render(config, generated, self.sizes, "/root/realpc", "")
-        self.assertIn("net0: e1000e,bridge=vmbr0,mac=" + generated["summary"]["mac"],
+        self.assertIn("net0: e1000e=" + generated["summary"]["mac"] + ",bridge=vmbr0",
                       result)
         self.assertNotIn("BC:24:11:7A:59:25", result)
 

@@ -7,7 +7,7 @@ import re
 import shlex
 import sys
 
-__version__ = "1.1.0"  # bump on every change to this script
+__version__ = "1.2.0"  # bump on every change to this script
 
 BAD_OUIS = {"52:54:00", "BC:24:11"}
 BAD_ARGS = ("virtio", "spice", "qemu-xhci", "pvpanic", "pcie-pci-bridge")
@@ -66,8 +66,10 @@ def lint(text, profile, require_files=True):
     for key, expected in (("agent", "0"), ("balloon", "0"), ("tablet", "0")):
         require(errors, current.get(key) == expected, f"{key} must be 0")
     topology = summary.get("topology") or {}
-    for key in ("sockets", "cores", "threads"):
+    # Proxmox has no "threads" key, so only sockets and cores are enforced here.
+    for key in ("sockets", "cores"):
         require(errors, current.get(key) == str(topology.get(key)), f"{key} differs from host topology")
+    require(errors, "threads" not in current, "threads is not a valid Proxmox config key")
     require(errors, "vcpus" not in current, "vcpus limits the host-coherent topology")
 
     type4 = smbios_options(args, 4)
@@ -91,9 +93,8 @@ def lint(text, profile, require_files=True):
         require(errors, marker not in args_line.lower(), f"forbidden virtual device marker: {marker}")
 
     net0 = current.get("net0", "")
-    require(errors, net0.startswith("e1000e=") or net0.startswith("e1000e,"),
-            "net0 is not e1000e")
-    require(errors, "mac=" + summary.get("mac", "") in net0, "net0 MAC differs from profile")
+    require(errors, net0.startswith("e1000e="), "net0 is not e1000e")
+    require(errors, "e1000e=" + summary.get("mac", "") in net0, "net0 MAC differs from profile")
     mac = re.search(r"\b([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})\b", net0)
     require(errors, bool(mac) and mac.group(1).upper()[:8] not in BAD_OUIS,
             "net0 has a Proxmox/QEMU OUI")

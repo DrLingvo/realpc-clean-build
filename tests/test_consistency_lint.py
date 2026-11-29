@@ -62,8 +62,8 @@ args: unchanged
             bad = text.replace("smbios1: uuid=" + profile["summary"]["uuid"],
                                "smbios1: uuid=00000000-0000-0000-0000-000000000000")
             self.assertTrue(any("UUID" in error for error in LINT.lint(bad, profile)))
-            bad = text.replace("e1000e,bridge", "e1000e,bridge").replace(
-                "mac=" + profile["summary"]["mac"], "mac=52:54:00:01:02:03")
+            bad = text.replace("e1000e=" + profile["summary"]["mac"],
+                               "e1000e=52:54:00:01:02:03")
             self.assertTrue(any("MAC" in error or "OUI" in error for error in LINT.lint(bad, profile)))
             bad = text.replace("cores: " + str(profile["summary"]["topology"]["cores"]), "cores: 1")
             self.assertTrue(any("topology" in error for error in LINT.lint(bad, profile)))

@@ -132,8 +132,11 @@ if "realpc_kvm_msr_gp" not in src:
     if brace < 0:
         raise SystemExit("Cannot find KVM MSR handler body")
     patch = """
-\t/* realpc_kvm_msr_gp: bare-metal RDMSR of KVM MSRs raises #GP. */
-\tif (msr_info->index >= 0x4b564d00 &&
+\t/* realpc_kvm_msr_gp: a GUEST RDMSR of KVM MSRs raises #GP (bare metal has no such MSRs).
+\t * Host-initiated reads from QEMU (KVM_GET_MSRS for state save/restore) must still be
+\t * served, or QEMU aborts on start/migration with a kvm_get_msrs assertion. */
+\tif (!msr_info->host_initiated &&
+\t    msr_info->index >= 0x4b564d00 &&
 \t    msr_info->index <= 0x4b564d08)
 \t\treturn 1;
 """
