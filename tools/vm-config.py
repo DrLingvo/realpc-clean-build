@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Render a coherent Strong-real PVE main section without touching snapshots."""
-__version__ = "1.3.0"  # bump on every change to this script
+__version__ = "1.4.0"  # bump on every change to this script
 import argparse
 import importlib.util
 import json
@@ -122,6 +122,27 @@ def put(main, key, value):
         main.append(f"{key}: {value}\n")
 
 
+# Realistic DIMM capacities (MiB), largest first. A VM's RAM is modeled as 1-8 identical
+# DIMMs of one of these sizes so the SMBIOS memory reads like a real machine, rather than
+# demanding a fixed 16 GiB module that most VMs are not a multiple of.
+DIMM_SIZES_MB = (32768, 16384, 8192, 4096, 2048, 1024)
+
+
+def choose_dimm_mb(memory_mb):
+    """Pick a realistic DIMM size (MiB) dividing memory_mb into 1-8 identical modules.
+
+    Prefer the largest size needing at most 4 modules (a typical desktop), then at most 8.
+    Returns None if the memory cannot be expressed as whole realistic DIMMs.
+    """
+    if memory_mb <= 0:
+        return None
+    for max_count in (4, 8):
+        for size in DIMM_SIZES_MB:
+            if memory_mb % size == 0 and 1 <= memory_mb // size <= max_count:
+                return size
+    return None
+
+
 def render(text, profile, sizes, acpi_dir, fragment_args="", allow_inexact=False):
     main, snapshots = split_main(text)
     current = values(main)
@@ -139,11 +160,13 @@ def render(text, profile, sizes, acpi_dir, fragment_args="", allow_inexact=False
         raise ValueError("net0 is required so the generated coherent MAC can be applied")
     try:
         memory_mb = int(current["memory"])
-        module_mb = int(summary["memory_module_mb"])
     except (KeyError, ValueError) as exc:
-        raise ValueError("memory and the profile DIMM module size are required") from exc
-    if memory_mb < module_mb or memory_mb % module_mb:
-        raise ValueError(f"memory must be a positive multiple of the {module_mb} MiB DIMM kit")
+        raise ValueError("the VM memory setting is required") from exc
+    module_mb = choose_dimm_mb(memory_mb)
+    if module_mb is None:
+        raise ValueError(f"VM memory {memory_mb} MiB cannot be modeled as 1-8 identical real "
+                         "DIMMs; use a standard amount (a multiple of 1024 MiB that fits in up "
+                         "to 8 DIMMs of 1/2/4/8/16/32 GB)")
 
     # net0 is exempt: its MAC is regenerated from the profile a few lines below, so a
     # stock Proxmox/QEMU OUI there is expected and gets overwritten. Other interfaces are

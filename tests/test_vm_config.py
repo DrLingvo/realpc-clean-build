@@ -115,9 +115,25 @@ args: snapshot-must-not-change
     def test_unknown_disk_size_fails_closed(self):
         with self.assertRaises(ValueError):
             VM.render(self.config, profile(), {}, "/acpi")
-        with self.assertRaises(ValueError):
-            VM.render(self.config.replace("memory: 16384", "memory: 8192"),
-                      profile(), self.sizes, "/acpi")
+
+    def test_memory_must_be_whole_real_dimms(self):
+        # Memory that cannot be whole realistic DIMMs fails closed.
+        for bad in ("1500", "9216"):  # not a 1 GiB multiple; 9 GiB needs >8 identical DIMMs
+            with self.subTest(memory=bad), self.assertRaises(ValueError):
+                VM.render(self.config.replace("memory: 16384", f"memory: {bad}"),
+                          profile(), self.sizes, "/acpi")
+        # Standard amounts that are not 16 GiB multiples now succeed.
+        for good in ("8192", "4096", "32768"):
+            with self.subTest(memory=good):
+                VM.render(self.config.replace("memory: 16384", f"memory: {good}"),
+                          profile(), self.sizes, "/acpi")
+
+    def test_dimm_size_divides_memory(self):
+        self.assertEqual(VM.choose_dimm_mb(8192), 8192)
+        self.assertEqual(VM.choose_dimm_mb(16384), 16384)
+        self.assertEqual(VM.choose_dimm_mb(65536), 32768)  # 2x32 GiB
+        self.assertIsNone(VM.choose_dimm_mb(1500))
+        self.assertIsNone(VM.choose_dimm_mb(0))
 
     def test_cdrom_is_preserved_without_a_disk_size_query(self):
         for cdrom in ("none,media=cdrom", "local:iso/windows.iso,media=cdrom"):
