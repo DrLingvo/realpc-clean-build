@@ -36,10 +36,13 @@ class PrebuiltKvmRecipeTests(unittest.TestCase):
         setup = self.read("deploy/realpc-setup.sh")
         self.assertIn("ensure_running_kernel_build_tree", setup)
         self.assertIn("proxmox-headers-$rel", setup)
-        prebuilt = setup.split("prebuilt_install_module()", 1)[1]
-        body = prebuilt.split("}", 1)[0]
-        self.assertLess(body.index("ensure_running_kernel_build_tree"),
-                        body.index("verify_prebuilt_assets"))
+        # The headers step must run inside verify_prebuilt_assets (the single chokepoint both
+        # install_strong and prebuilt_install_module reach) BEFORE verify_prebuilt_module reads
+        # Module.symvers -- otherwise the first verify, called early in install_strong, fails.
+        verify = setup.split("verify_prebuilt_assets()", 1)[1].split("\n}", 1)[0]
+        self.assertIn("ensure_running_kernel_build_tree", verify)
+        self.assertLess(verify.index("ensure_running_kernel_build_tree"),
+                        verify.index("verify_prebuilt_module"))
 
     def test_foreign_installed_kvm_is_replaced_not_refused(self):
         # A kvm.ko from another build (different vermagic) already on the host must NOT block

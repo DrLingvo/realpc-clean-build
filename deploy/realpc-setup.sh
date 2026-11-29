@@ -2,7 +2,7 @@
 ###############################################################################
 # realpc-setup.sh - install and update the open realpc build on Proxmox VE 9.
 # Repository: DrLingvo/realpc-clean-build
-# Script-Version: 1.2.0  (bump on every change to this script)
+# Script-Version: 1.3.0  (bump on every change to this script)
 #
 # Modes: check | normal | strong | update | configvm | rollback
 #   normal   Install QEMU with host-sensors, OVMF and ACPI files.
@@ -751,6 +751,8 @@ verify_prebuilt_assets(){
   local rel kvm_asset kvm_info
   rel="$(uname -r)"; kvm_asset="$(prebuilt_kvm_asset "$rel")"
   kvm_info="$(prebuilt_kvm_info_asset "$rel")"
+  # Make the running kernel's build tree available before the ABI check below needs it.
+  ensure_running_kernel_build_tree
   [[ -f "$WORKDIR/$kvm_asset" && -f "$WORKDIR/$kvm_info" ]] \
     || die "Release $RESOLVED_TAG has no prebuilt KVM for $rel; rerun with --kvm-build"
   verify_assets "$WORKDIR" "$kvm_asset" "$kvm_info" \
@@ -795,8 +797,7 @@ ensure_running_kernel_build_tree(){
   apt-get update >/dev/null 2>&1 || true
   apt-get install -y "proxmox-headers-$rel" >/dev/null 2>&1 \
     || apt-get install -y "pve-headers-$rel" >/dev/null 2>&1 || true
-  [[ -s "$symvers" ]] \
-    || die "Could not obtain $symvers (tried headers for $rel). Install the matching kernel headers, or rerun with --kvm-build."
+  [[ -s "$symvers" ]] || die "Kernel headers for the running kernel $rel are not installed and could not be fetched (tried: apt-get install proxmox-headers-$rel). Run that command manually to see why, or boot the kernel whose headers are installed, or rerun with --kvm-build."
   ok "Installed kernel headers for $rel"
 }
 
@@ -804,7 +805,6 @@ prebuilt_install_module(){
   local rel kvm_asset kvm_info built
   rel="$(uname -r)"; kvm_asset="$(prebuilt_kvm_asset "$rel")"
   kvm_info="$(prebuilt_kvm_info_asset "$rel")"
-  ensure_running_kernel_build_tree
   verify_prebuilt_assets
   warn "Installing the verified prebuilt kvm.ko is EXPERIMENTAL and affects the whole host."
   prepare_kernel_tools
