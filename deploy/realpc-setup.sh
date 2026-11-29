@@ -43,7 +43,7 @@ CFG_PMU=1                                 # configvm: 1 = expose the vPMU; 0 = o
 CFG_CLOAK=1                               # configvm: 1 = mark this VM for the patched kvm.ko
                                           #   (per-VM anti-detect); 0 = leave it a normal guest
 
-CFG_AML=(ssdt.aml wsmt.aml)
+CFG_AML=(ssdt.aml)                        # WSMT comes from the patched OVMF firmware, not injected
 CFG_KERNEL_ASSET="realpc-kernel-tools.tar.gz"
 CFG_VM_TOOLS_ASSET="realpc-vm-tools.tar.gz"
 CFG_SOURCE_ASSET="SOURCE-COMMIT"
@@ -54,7 +54,7 @@ CFG_SOURCE_ASSET="SOURCE-COMMIT"
 
 set -uo pipefail
 
-SCRIPT_VERSION="1.8.0"  # shown at startup; bump on every change to this script
+SCRIPT_VERSION="1.9.0"  # shown at startup; bump on every change to this script
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SELF_NAME%.*}"

@@ -14,13 +14,13 @@ mkdir -p "$WORKDIR"
 printf qemu > "$WORKDIR/pve-qemu-kvm_1_amd64.deb"
 printf ovmf > "$WORKDIR/pve-edk2-firmware-ovmf_1_all.deb"
 printf '0123456789abcdef0123456789abcdef01234567\n' > "$WORKDIR/SOURCE-COMMIT"
-for name in ssdt.aml wsmt.aml; do printf '%s' "$name" > "$WORKDIR/$name"; done
+for name in ssdt.aml; do printf '%s' "$name" > "$WORKDIR/$name"; done
 printf tools > "$WORKDIR/realpc-vm-tools.tar.gz"
 (cd "$WORKDIR" && sha256sum ./* > SHA256SUMS)
 required=(pve-qemu-kvm_1_amd64.deb pve-edk2-firmware-ovmf_1_all.deb SOURCE-COMMIT
-          realpc-vm-tools.tar.gz ssdt.aml wsmt.aml)
+          realpc-vm-tools.tar.gz ssdt.aml)
 verify_assets "$WORKDIR" "${required[@]}" >/dev/null
-grep -q 'dist/wsmt.aml' "$ROOT/.github/workflows/release.yml"
+grep -q 'dist/ssdt.aml' "$ROOT/.github/workflows/release.yml"
 grep -q 'source/tests/guest_audit.ps1' "$ROOT/.github/workflows/release.yml"
 # Production VM arguments come only from the generated host profile.
 grep -q 'gen-profile.py' "$ROOT/deploy/realpc-setup.sh"
@@ -409,19 +409,6 @@ st_set CONF_VMS "101 102"; TRANSACTION_VMID=102
 rollback 1 >/dev/null
 [[ $(cat "$TMP/101.conf") == current-101 ]] || { echo "unrelated VM 101 was rolled back" >&2; exit 1; }
 [[ $(cat "$TMP/102.conf") == backup-102 ]] || { echo "current VM 102 was not rolled back" >&2; exit 1; }
-
-# WSMT is a standard 36-byte ACPI header plus one 32-bit protection-flags field.
-python3 -I "$ROOT/acpi/build-wsmt.py" "$TMP/wsmt.aml"
-python3 -I - "$TMP/wsmt.aml" <<'PY'
-from pathlib import Path
-import struct
-import sys
-p = Path(sys.argv[1]).read_bytes()
-assert len(p) == 40 and p[:4] == b"WSMT"
-assert struct.unpack_from("<I", p, 4)[0] == 40
-assert struct.unpack_from("<I", p, 36)[0] == 0
-assert sum(p) & 0xff == 0
-PY
 
 echo "setup asset/transaction tests: PASS"
 

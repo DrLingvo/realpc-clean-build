@@ -7,7 +7,7 @@ import re
 import shlex
 import sys
 
-__version__ = "1.2.0"  # bump on every change to this script
+__version__ = "1.3.0"  # bump on every change to this script
 
 BAD_OUIS = {"52:54:00", "BC:24:11"}
 BAD_ARGS = ("virtio", "spice", "qemu-xhci", "pvpanic", "pcie-pci-bridge")
@@ -133,7 +133,7 @@ def lint(text, profile, require_files=True):
         for path in file_args:
             require(errors, Path(path).is_file() and Path(path).stat().st_size > 0,
                     f"missing or empty SMBIOS file {path}")
-        for name in ("ssdt.aml", "wsmt.aml"):
+        for name in ("ssdt.aml",):
             require(errors, any(token.startswith("file=") and
                                 Path(token[5:]).name == name and Path(token[5:]).is_file()
                                 for token in args), f"missing ACPI table {name}")

@@ -30,7 +30,7 @@ class ConsistencyLintTest(unittest.TestCase):
         SMBIOS.write_profile_records(profile, directory)
         acpi = Path(directory) / "acpi"
         acpi.mkdir()
-        for name in ("ssdt.aml", "wsmt.aml"):
+        for name in ("ssdt.aml",):
             (acpi / name).write_bytes(name.encode())
         config = """memory: 16384
 net0: virtio=02:F0:5D:01:02:03,bridge=vmbr0

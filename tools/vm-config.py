@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Render a coherent Strong-real PVE main section without touching snapshots."""
-__version__ = "1.5.0"  # bump on every change to this script
+__version__ = "1.6.0"  # bump on every change to this script
 import argparse
 import importlib.util
 import json
@@ -227,7 +227,9 @@ def render(text, profile, sizes, acpi_dir, fragment_args="", allow_inexact=False
     if summary["host_vendor"] == "intel":
         args += " -device host-sensors"
     args += " " + " ".join(disk_args)
-    args = f"-acpitable file={acpi_dir}/ssdt.aml -acpitable file={acpi_dir}/wsmt.aml " + args
+    # Only our SSDT is injected. WSMT is provided (once) by the patched OVMF firmware; injecting a
+    # second copy via -acpitable produced a duplicate WSMT signature that fingerprinting flags.
+    args = f"-acpitable file={acpi_dir}/ssdt.aml " + args
     if fragment_args:
         args += " " + fragment_args.strip()
     lowered = args.lower()

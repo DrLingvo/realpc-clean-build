@@ -21,7 +21,7 @@ def main():
         out = Path(tmp)
         env = dict(os.environ)
         run(["bash", str(ROOT / "acpi" / "build-acpi.sh"), str(out)], env=env)
-        for name in ("ssdt.aml", "ssdt-battery.aml", "wsmt.aml"):
+        for name in ("ssdt.aml", "ssdt-battery.aml"):
             data = (out / name).read_bytes()
             assert len(data) >= 36 and struct.unpack_from("<I", data, 4)[0] == len(data)
             assert sum(data) & 0xFF == 0, f"bad checksum: {name}"
@@ -40,6 +40,8 @@ def main():
         assert "ACPI Error" not in result.stdout + result.stderr
         assert not (out / "ssdt-ec.aml").exists()
         assert not (out / "hpet.aml").exists()
+        # WSMT is intentionally not built here; the patched OVMF firmware provides it.
+        assert not (out / "wsmt.aml").exists()
     print("ACPI checks passed: headers, checksums, namespace, iasl and acpiexec")
 
 

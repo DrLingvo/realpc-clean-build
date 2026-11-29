@@ -27,5 +27,5 @@ open(p, 'wb').write(b)
 EOF
 done
 # The output is intentionally different from the historical author tables.
-
-python3 -I "$here/build-wsmt.py" "$out/wsmt.aml"
+# No WSMT is built here: the patched OVMF firmware already provides a single clean WSMT, so
+# injecting our own produced a duplicate signature. See tools/vm-config.py and tests/check.py.
