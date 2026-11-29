@@ -2,7 +2,7 @@
 ###############################################################################
 # realpc-setup.sh - install and update the open realpc build on Proxmox VE 9.
 # Repository: DrLingvo/realpc-clean-build
-# Script-Version: 1.4.0  (bump on every change to this script)
+# Script-Version: 1.5.0  (bump on every change to this script)
 #
 # Modes: check | normal | strong | update | configvm | rollback
 #   normal   Install QEMU with host-sensors, OVMF and ACPI files.
@@ -35,6 +35,9 @@ CFG_SKIP_DISK_SIZE=0                       # configvm: 1 = skip exact disk-size 
 CFG_KSRC=""                               # strong build: matching kernel source tree
 CFG_KVM_BUILD=0                           # strong: 0: prebuilt; 1: build on this host
 CFG_MIN_FREE_MB=8192                      # strong build: minimum free space in WORKDIR
+CFG_ALLOW_FOREIGN_PKG=1                   # 1: replace a foreign custom pve-qemu/ovmf that
+                                          #    cannot be preserved (rollback restores stock);
+                                          #    0: refuse unless the exact package can be backed up
 
 CFG_AML=(ssdt.aml wsmt.aml)
 CFG_KERNEL_ASSET="realpc-kernel-tools.tar.gz"
@@ -47,7 +50,7 @@ CFG_SOURCE_ASSET="SOURCE-COMMIT"
 
 set -uo pipefail
 
-SCRIPT_VERSION="1.4.0"  # shown at startup; bump on every change to this script
+SCRIPT_VERSION="1.5.0"  # shown at startup; bump on every change to this script
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SELF_NAME%.*}"
@@ -55,7 +58,7 @@ SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SEL
 REPO="$CFG_REPO"; MODE="$CFG_MODE"; RELEASE="$CFG_RELEASE"; WORKDIR="$CFG_WORKDIR"
 DOWNLOAD="$CFG_DOWNLOAD"; LOG="$CFG_LOG"; LOGFILE="$CFG_LOGFILE"; VMID="$CFG_VMID"
 YES="$CFG_YES"; CPU_MODEL=""; HOST_SOCKET=""; KSRC="$CFG_KSRC"; KVM_BUILD="$CFG_KVM_BUILD"
-SKIP_DISK_SIZE="$CFG_SKIP_DISK_SIZE"
+SKIP_DISK_SIZE="$CFG_SKIP_DISK_SIZE"; ALLOW_FOREIGN_PKG="$CFG_ALLOW_FOREIGN_PKG"
 
 usage(){
   cat <<'EOF'
@@ -596,13 +599,20 @@ backup_packages(){
     if [[ -n "$candidate" ]]; then
       cp -a "$candidate" "$pkgdir/" || die "Could not copy the verified backup for $pkg"
     else
-      (cd "$pkgdir" && apt-get download "$pkg=$version") \
+      (cd "$pkgdir" && apt-get download -o APT::Sandbox::User=root "$pkg=$version") \
         || die "Could not download backup $pkg=$version; no package changes were made"
     fi
     deb=$(find "$pkgdir" -maxdepth 1 -type f -name "${pkg}_*.deb" | head -1)
     [[ -n "$deb" ]] || die "No .deb backup was created for $pkg"
-    package_backup_matches "$pkg" "$deb" "$version" \
-      || die "Backup $pkg=$version does not match the installed custom package; no package changes were made"
+    if ! package_backup_matches "$pkg" "$deb" "$version"; then
+      # The installed package is a custom build (same version string, different bytes) that is
+      # not downloadable. We cannot preserve it exactly. By default this tool replaces such a
+      # foreign stack, so record the stock $version as the rollback target (a rollback then
+      # restores the stock package from the repo). Set CFG_ALLOW_FOREIGN_PKG=0 to refuse instead.
+      [[ "$ALLOW_FOREIGN_PKG" == 1 ]] \
+        || die "Backup $pkg=$version does not match the installed custom package; no package changes were made (set CFG_ALLOW_FOREIGN_PKG=1 to replace it and roll back to stock)"
+      warn "Installed $pkg=$version is a custom build and cannot be preserved; proceeding. A rollback would restore the stock $version from the repo, not the custom build."
+    fi
     backups[$pkg]="$deb"
   done
   for pkg in pve-qemu-kvm pve-edk2-firmware-ovmf; do

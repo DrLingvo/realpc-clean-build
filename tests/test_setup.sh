@@ -98,7 +98,8 @@ dpkg-query(){
 apt-mark(){ return 0; }
 apt-get(){
   [[ "$1" == download ]] || return 1
-  local spec=$2 pkg version
+  shift; while [[ "${1:-}" == -o ]]; do shift 2; done
+  local spec=$1 pkg version
   pkg=${spec%%=*}; version=${spec#*=}
   cp "$TMP/repo/${pkg}_${version}.deb" . || return 1
 }
@@ -158,6 +159,7 @@ done
 # If the second backup is only a same-version stock package, fail before any
 # rollback journal fields are replaced by a mixed old/new set.
 if (
+  ALLOW_FOREIGN_PKG=0
   WORKDIR="$TMP/mismatched-backup"; STATE="$WORKDIR/.realpc-state"; DPKG_INFO_DIR="$TMP/mismatch-info"
   PRESERVED_ASSET_DIR=""; mkdir -p "$WORKDIR"
   st_set OLD_pve-qemu-kvm_DEB previous-journal-entry
@@ -165,16 +167,37 @@ if (
   write_installed_md5 pve-edk2-firmware-ovmf custom-pve-edk2-firmware-ovmf
   apt-get(){
     [[ "$1" == download ]] || return 1
-    local spec=$2 pkg version
+    shift; while [[ "${1:-}" == -o ]]; do shift 2; done
+    local spec=$1 pkg version
     pkg=${spec%%=*}; version=${spec#*=}
     cp "$TMP/repo/${pkg}_${version}.deb" . || return 1
   }
   backup_packages >/dev/null 2>&1
 ); then
-  echo "same-version stock package was accepted as a custom backup" >&2; exit 1
+  echo "strict mode accepted a same-version stock package as a custom backup" >&2; exit 1
 fi
 [[ $(sed -n 's/^OLD_pve-qemu-kvm_DEB=//p' "$TMP/mismatched-backup/.realpc-state") == previous-journal-entry ]] \
   || { echo "failed backup damaged the previous rollback journal" >&2; exit 1; }
+
+# With CFG_ALLOW_FOREIGN_PKG=1 (default), a foreign custom package is replaced: the backup
+# step records the stock package of the same version as the rollback target and proceeds.
+(
+  ALLOW_FOREIGN_PKG=1
+  WORKDIR="$TMP/foreign-ok"; STATE="$WORKDIR/.realpc-state"; DPKG_INFO_DIR="$TMP/mismatch-info"
+  PRESERVED_ASSET_DIR=""; mkdir -p "$WORKDIR"
+  write_installed_md5 pve-qemu-kvm stock-pve-qemu-kvm
+  write_installed_md5 pve-edk2-firmware-ovmf custom-pve-edk2-firmware-ovmf
+  apt-get(){
+    [[ "$1" == download ]] || return 1
+    shift; while [[ "${1:-}" == -o ]]; do shift 2; done
+    local spec=$1 pkg version
+    pkg=${spec%%=*}; version=${spec#*=}
+    cp "$TMP/repo/${pkg}_${version}.deb" . || return 1
+  }
+  backup_packages >/dev/null 2>&1 || exit 1
+  deb="$(st_get OLD_pve-edk2-firmware-ovmf_DEB)"
+  [[ -f "$deb" ]] || exit 1
+) || { echo "foreign-package replace mode did not proceed with a stock rollback target" >&2; exit 1; }
 
 # Prove with real dpkg in an isolated package database that explicit dpkg -i
 # reinstalls same-version custom payloads even when both packages are held.
