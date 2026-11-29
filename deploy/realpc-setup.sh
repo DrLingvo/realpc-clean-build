@@ -2,7 +2,7 @@
 ###############################################################################
 # realpc-setup.sh - install and update the open realpc build on Proxmox VE 9.
 # Repository: DrLingvo/realpc-clean-build
-# Script-Version: 1.5.0  (bump on every change to this script)
+# Script-Version: 1.6.0  (bump on every change to this script)
 #
 # Modes: check | normal | strong | update | configvm | rollback
 #   normal   Install QEMU with host-sensors, OVMF and ACPI files.
@@ -50,7 +50,7 @@ CFG_SOURCE_ASSET="SOURCE-COMMIT"
 
 set -uo pipefail
 
-SCRIPT_VERSION="1.5.0"  # shown at startup; bump on every change to this script
+SCRIPT_VERSION="1.6.0"  # shown at startup; bump on every change to this script
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SELF_NAME%.*}"
@@ -648,11 +648,21 @@ install_userspace(){
   backup_packages
   # Record rollback scope before the first package database change.
   st_set PKGS 1; TRANSACTION_PKGS=1
-  info "Installing only the two verified release packages with dpkg"
-  # APT may skip a same-version custom QEMU, reject a held/downgraded OVMF,
-  # or upgrade unrelated dependencies. dpkg installs exactly these two files.
-  dpkg -i "$q" "$o" \
-    || die "Package installation failed; changes will be rolled back"
+  info "Installing the two verified release packages"
+  # dpkg installs exactly these two files (even at the same version, ignoring holds),
+  # which APT would skip or refuse. But dpkg does not fetch dependencies: a release
+  # package can need a newer library than the host has (e.g. a newer Ceph client lib),
+  # which leaves it unconfigured. In that case pull the missing dependencies from the
+  # repository and configure. apt touches only the dependency closure; the two release
+  # packages stay exactly the files dpkg installed.
+  if ! dpkg -i "$q" "$o"; then
+    warn "dpkg reported unmet dependencies; resolving them from the repository with apt"
+    apt-get update >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get -y -f install \
+      || die "Could not resolve package dependencies from the repository; changes will be rolled back. If apt reports a required version (e.g. a newer Ceph library) is unavailable, run 'apt update && apt full-upgrade' first, then retry."
+    dpkg -i "$q" "$o" \
+      || die "Packages are still unconfigured after resolving dependencies; changes will be rolled back"
+  fi
   package_database_healthy \
     || die "Package database is unhealthy after installation; changes will be rolled back"
   apt-mark hold pve-qemu-kvm pve-edk2-firmware-ovmf || die "Could not set apt hold"

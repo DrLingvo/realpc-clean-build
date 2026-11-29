@@ -262,7 +262,8 @@ fi
     "$TMP/exact-install.calls"
 ) || { echo "exact same-version/held package installation failed" >&2; exit 1; }
 
-# A dpkg failure leaves the rollback scope armed and never falls back to APT.
+# Unmet dependencies the repo cannot satisfy: the installer tries to resolve them
+# from the repo and, failing that, dies with the rollback scope still armed.
 if (
   WORKDIR="$TMP/exact-install-fail"; STATE="$WORKDIR/.realpc-state"; mkdir -p "$WORKDIR"
   YES=1; TRANSACTION_PKGS=0
@@ -273,23 +274,49 @@ if (
   backup_packages(){ :; }
   dpkg(){
     printf 'dpkg %s\n' "$1" >> "$TMP/exact-install-fail.calls"
-    [[ "$1" == --audit ]]
+    [[ "$1" == --audit ]]   # dpkg -i always fails (unmet deps)
   }
   apt-get(){
-    printf 'apt-get %s\n' "$1" >> "$TMP/exact-install-fail.calls"
-    [[ "$1" == check ]]
+    printf 'apt-get %s\n' "$*" >> "$TMP/exact-install-fail.calls"
+    [[ "$1" == check ]]     # "check" ok; update and "-f install" fail (repo can't satisfy)
   }
   install_userspace >/dev/null 2>&1
 ); then
-  echo "dpkg installation failure was accepted" >&2; exit 1
+  echo "unresolved dependencies were accepted" >&2; exit 1
 fi
 [[ $(sed -n 's/^PKGS=//p' "$TMP/exact-install-fail/.realpc-state") == 1 ]] \
   || { echo "failed installation did not preserve rollback scope" >&2; exit 1; }
-[[ $(grep -c '^dpkg --audit$' "$TMP/exact-install-fail.calls") == 1 \
-   && $(grep -c '^apt-get check$' "$TMP/exact-install-fail.calls") == 1 ]] \
-  || { echo "failed installation ran a post-change health check incorrectly" >&2; exit 1; }
-! grep -q 'apt-get install' "$TMP/exact-install-fail.calls" \
-  || { echo "failed installation fell back to APT" >&2; exit 1; }
+grep -q 'apt-get -y -f install' "$TMP/exact-install-fail.calls" \
+  || { echo "installer did not attempt dependency resolution" >&2; exit 1; }
+
+# Unmet dependencies the repo CAN satisfy: dpkg fails once, apt -f install pulls the
+# deps, and the second dpkg -i configures the packages.
+(
+  WORKDIR="$TMP/deps-resolved"; STATE="$WORKDIR/.realpc-state"; mkdir -p "$WORKDIR"
+  YES=1; TRANSACTION_PKGS=0
+  make_deb pve-qemu-kvm 11.1-test release-qemu \
+    "$WORKDIR/pve-qemu-kvm_11.1-test_amd64.deb" deps-q
+  make_deb pve-edk2-firmware-ovmf 4.0-test release-ovmf \
+    "$WORKDIR/pve-edk2-firmware-ovmf_4.0-test_all.deb" deps-o
+  backup_packages(){ :; }; record_installed_packages(){ :; }; apt-mark(){ :; }
+  dpkg(){
+    printf 'dpkg %s\n' "$1" >> "$TMP/deps-resolved.calls"
+    case "$1" in
+      --audit) return 0 ;;
+      -i) [[ -f "$TMP/deps-ok" ]] ;;   # dpkg -i fails until deps are "installed"
+    esac
+  }
+  apt-get(){
+    printf 'apt-get %s\n' "$*" >> "$TMP/deps-resolved.calls"
+    case "$1" in
+      check|update) return 0 ;;
+      *) : > "$TMP/deps-ok"; return 0 ;;   # "-f install" provides the missing deps
+    esac
+  }
+  install_userspace >/dev/null 2>&1 || exit 1
+  grep -q 'apt-get -y -f install' "$TMP/deps-resolved.calls" || exit 1
+  [[ $(grep -c '^dpkg -i' "$TMP/deps-resolved.calls") == 2 ]] || exit 1
+) || { echo "dependency-resolution install path failed" >&2; exit 1; }
 
 # Automatic rollback restores only the exact archived packages, including a
 # held OVMF, and checks dependency health after both dpkg operations.
