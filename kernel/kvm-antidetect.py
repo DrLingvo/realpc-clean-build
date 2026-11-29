@@ -203,6 +203,33 @@ if "realpc_kvm_msr_gp" not in src:
 """
     src = src[:brace + 1] + patch + src[brace + 1:]
 
+# Forward prototypes for the registry helpers. The helpers are defined once (in REGISTRY, next to
+# kvm_emulate_hypercall late in x86.c) but referenced earlier -- the KVM MSR handler that gets the
+# #GP gate sits well above that definition. Place the prototypes before the earliest function that
+# references them, so every use is preceded by a declaration and every definition by a prototype.
+# This fixes -Wimplicit-function-declaration and -Werror=missing-prototypes regardless of the order
+# these functions happen to appear in this kernel's x86.c.
+if "realpc_cloak_prototypes" not in src:
+    protos = (
+        "/* realpc_cloak_prototypes */\n"
+        "bool realpc_is_cloaked(struct kvm *kvm);\n"
+        "void realpc_set_cloaked(struct kvm *kvm);\n"
+        "void realpc_clear_cloaked(struct kvm *kvm);\n\n"
+    )
+    ref_signatures = (
+        "int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)",
+        "static int kvm_get_msr(struct kvm_vcpu *vcpu, struct msr_data *msr_info)",
+        "static int emulator_fix_hypercall(struct x86_emulate_ctxt *ctxt)",
+        "int kvm_emulate_hypercall(struct kvm_vcpu *vcpu)",
+        "void kvm_arch_destroy_vm(struct kvm *kvm)",
+    )
+    ref_positions = [p for p in (src.find(s) for s in ref_signatures) if p >= 0]
+    if not ref_positions:
+        raise SystemExit("Cannot place realpc cloak prototypes: no reference function found")
+    earliest = min(ref_positions)
+    proto_at = src.rfind("\n", 0, earliest) + 1
+    src = src[:proto_at] + protos + src[proto_at:]
+
 # 6. In cpuid.c: detect the QEMU realpc-cloak marker, record the VM, strip the marker, and for a
 # cloaked VM clear the hypervisor bit and the KVM signature/feature leaves. Non-cloaked VMs are
 # untouched. This runs when userspace installs the vCPU CPUID, not in the timing path.
