@@ -7,8 +7,25 @@ import re
 import shlex
 import sys
 
+__version__ = "1.1.0"  # bump on every change to this script
+
 BAD_OUIS = {"52:54:00", "BC:24:11"}
 BAD_ARGS = ("virtio", "spice", "qemu-xhci", "pvpanic", "pcie-pci-bridge")
+
+# Realistic DIMM capacities (MiB), largest first. Must match vm-config.py: a VM's RAM is
+# modeled as 1-8 identical DIMMs of one of these sizes, not a fixed 16 GiB kit.
+DIMM_SIZES_MB = (32768, 16384, 8192, 4096, 2048, 1024)
+
+
+def choose_dimm_mb(memory_mb):
+    """Largest realistic DIMM (MiB) dividing memory_mb into 1-8 identical modules, or None."""
+    if memory_mb <= 0:
+        return None
+    for max_count in (4, 8):
+        for size in DIMM_SIZES_MB:
+            if memory_mb % size == 0 and 1 <= memory_mb // size <= max_count:
+                return size
+    return None
 
 
 def main_section(text):
@@ -92,11 +109,10 @@ def lint(text, profile, require_files=True):
             require(errors, field in prop, f"{key} ATA identity lacks {field}")
     try:
         memory = int(current["memory"])
-        module = int(summary["memory_module_mb"])
-        require(errors, memory > 0 and memory % module == 0,
-                "memory is not a whole number of profile DIMMs")
+        require(errors, choose_dimm_mb(memory) is not None,
+                "memory is not a whole number of real DIMMs (1-8 identical 1/2/4/8/16/32 GB modules)")
     except (KeyError, ValueError):
-        errors.append("invalid memory or DIMM size")
+        errors.append("invalid memory")
 
     type17 = smbios_options(args, 17)
     require(errors, len(type17) == 1, "one per-DIMM type 17 template is required")

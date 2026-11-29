@@ -46,6 +46,16 @@ args: unchanged
             text, profile = self.make_config(tmp)
             self.assertEqual(LINT.lint(text, profile), [])
 
+    def test_memory_dimm_check_matches_vm_config(self):
+        # The lint must accept the same realistic DIMM sizes vm-config allows (e.g. 8 GiB),
+        # not demand the profile's nominal 16 GiB module.
+        with tempfile.TemporaryDirectory() as tmp:
+            text, profile = self.make_config(tmp)
+            good = text.replace("memory: 16384", "memory: 8192")
+            self.assertEqual([e for e in LINT.lint(good, profile) if "DIMM" in e or "memory" in e], [])
+            bad = text.replace("memory: 16384", "memory: 9216")  # 9 GiB: >8 identical DIMMs
+            self.assertTrue(any("DIMM" in e for e in LINT.lint(bad, profile)))
+
     def test_cross_layer_corruption_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             text, profile = self.make_config(tmp)
