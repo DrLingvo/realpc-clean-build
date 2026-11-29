@@ -2,7 +2,7 @@
 ###############################################################################
 # realpc-setup.sh - install and update the open realpc build on Proxmox VE 9.
 # Repository: DrLingvo/realpc-clean-build
-# Script-Version: 1.3.0  (bump on every change to this script)
+# Script-Version: 1.4.0  (bump on every change to this script)
 #
 # Modes: check | normal | strong | update | configvm | rollback
 #   normal   Install QEMU with host-sensors, OVMF and ACPI files.
@@ -47,6 +47,8 @@ CFG_SOURCE_ASSET="SOURCE-COMMIT"
 
 set -uo pipefail
 
+SCRIPT_VERSION="1.4.0"  # shown at startup; bump on every change to this script
+
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SELF_NAME%.*}"
 
@@ -60,7 +62,8 @@ usage(){
 Usage: bash realpc-setup.sh [options]
 
 Options:
-  --mode M          check|normal|strong|update|configvm|rollback
+  --mode M          check|normal|strong|update|configvm|all|rollback
+                    all = strong install + re-skin the VM in one run (needs --vmid)
   --release R       latest or an exact release tag (default: latest)
   --dir D           Work directory (default: /root/realpc)
   --download 0|1    Download release assets or use existing files
@@ -77,7 +80,10 @@ Options:
   --yes, -y         Skip confirmation prompts
   -h, --help        Show this help
 
-Recommended first installation:
+Recommended first installation (one command):
+  bash realpc-setup.sh --mode all --vmid 100 --skip-disk-size --yes
+
+Or in two explicit steps:
   bash realpc-setup.sh --mode strong --yes
   bash realpc-setup.sh --mode configvm --vmid 100 --yes
 
@@ -990,6 +996,7 @@ PY
 # Tests source these functions without running host checks or modifications.
 [[ "${REALPC_SETUP_SOURCE_ONLY:-0}" == 1 ]] && return 0
 
+echo "=== realpc-setup.sh  version $SCRIPT_VERSION ==="
 do_check; echo
 case "$MODE" in
   check) : ;;
@@ -1004,5 +1011,15 @@ case "$MODE" in
       rollback) rollback ;;
     esac
     ;;
-  *) die "Mode must be check, normal, strong, update, configvm or rollback" ;;
+  all)
+    # One-shot: strong host install, then re-skin the VM. Needs --vmid.
+    [[ -n "$VMID" ]] || die "Mode all needs --vmid N"
+    need_root
+    acquire_host_tools_lock
+    install_strong
+    info "Stopping VM $VMID before re-skinning..."
+    qm stop "$VMID" >/dev/null 2>&1 || true
+    configvm
+    ;;
+  *) die "Mode must be check, normal, strong, update, configvm, all or rollback" ;;
 esac
