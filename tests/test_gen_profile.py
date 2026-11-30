@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import importlib.util
+import io
 import json
 import os
 import random
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import unittest
 import uuid
+from contextlib import redirect_stdout
 from unittest import mock
 from pathlib import Path
 
@@ -102,6 +104,26 @@ Processor Information
         self.assertIn("processor-id=" + summary["processor_id"], args)
         self.assertEqual(summary["memory_module_mb"], 16384)
         self.assertIn("uefi=on", args)
+
+    def test_native_type11_uses_board_coherent_oem_strings(self):
+        _, args, _, _, _ = MODULE.gen(
+            "intel_desktop_lga1200", "neutral", 0, host_vendor="intel",
+            host_cpu_model="Intel Host CPU")
+        vendor = re.search(r'-smbios type=2,manufacturer="([^"]+)"', args).group(1)
+        model = re.search(r'-smbios type=2,.*?product="([^"]+)"', args).group(1)
+        expected = f'-smbios type=11,value="{vendor}",value="Board: {model}"'
+        self.assertIn(expected, args)
+        for marker in ("QEMU", "BOCHS", "BXPC", "SeaBIOS", "EDK", "OVMF"):
+            self.assertNotIn(marker, expected)
+
+    def test_startup_prints_script_version(self):
+        output = io.StringIO()
+        with mock.patch.object(sys, "argv", ["gen-profile.py", "--list"]), \
+                redirect_stdout(output):
+            MODULE.main()
+        self.assertEqual(MODULE.__version__, "1.2.0")
+        self.assertEqual(output.getvalue().splitlines()[0],
+                         "gen-profile.py version 1.2.0")
 
     def test_smbios_commas_are_escaped_for_qemu_option_parser(self):
         _, args, _, _, _ = MODULE.gen(
