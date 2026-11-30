@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Render a coherent Strong-real PVE main section without touching snapshots."""
-__version__ = "1.7.0"  # bump on every change to this script
+__version__ = "1.8.0"  # bump on every change to this script
 import argparse
 import importlib.util
 import json
@@ -228,6 +228,11 @@ def render(text, profile, sizes, acpi_dir, fragment_args="", allow_inexact=False
     if type17_count != 1:
         raise ValueError("Strong-real profile requires exactly one SMBIOS type 17 template")
     for path in summary.get("smbios_files", []):
+        args += " -smbios file=" + shlex.quote(path)
+    # QEMU builds type 16/17/19 but never type 20 (Memory Device Mapped Address), so Windows
+    # leaves Win32_MemoryDevice empty and al-khaser flags it. Inject one type 20 per modeled
+    # DIMM, pointing at QEMU's own type 17/19 handles, so the class is populated.
+    for path in SMBIOS.write_memory_mapped_records(acpi_dir, memory_mb // module_mb, module_mb):
         args += " -smbios file=" + shlex.quote(path)
     if summary["host_vendor"] == "intel":
         args += " -device host-sensors"
