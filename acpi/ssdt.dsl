@@ -1,5 +1,10 @@
 DefinitionBlock ("", "SSDT", 2, "ALASKA", "A M I   ", 0x00000001)
 {
+    // First CPU from QEMU's DSDT (\_SB.CPUS.C000, _HID ACPI0007); referenced by _PSL so the
+    // thermal zones have a passive-cooling target and Windows lists them in the
+    // ThermalZoneInformation performance counter.
+    External (\_SB.CPUS.C000, DeviceObj)
+
     Scope (\_SB)
     {
         Device (HSEN)
@@ -74,6 +79,7 @@ DefinitionBlock ("", "SSDT", 2, "ALASKA", "A M I   ", 0x00000001)
             Method (_TSP, 0, NotSerialized) { Return (0x0A) }
             Method (_TZP, 0, NotSerialized) { Return (0x012C) }
             Method (_AC0, 0, NotSerialized) { Return (0x0FA0) }
+            Method (_PSL, 0, NotSerialized) { Return (Package (0x01) { \_SB.CPUS.C000 }) }
             Name (_AL0, Package (0x01) { FAN0 })
         }
 
@@ -93,6 +99,7 @@ DefinitionBlock ("", "SSDT", 2, "ALASKA", "A M I   ", 0x00000001)
             Method (_TSP, 0, NotSerialized) { Return (0x0A) }
             Method (_TZP, 0, NotSerialized) { Return (0x012C) }
             Method (_AC0, 0, NotSerialized) { Return (0x0FA0) }
+            Method (_PSL, 0, NotSerialized) { Return (Package (0x01) { \_SB.CPUS.C000 }) }
             Name (_AL1, Package (0x01) { FAN1 })
         }
     }
