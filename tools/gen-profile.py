@@ -12,8 +12,8 @@ Two outputs, because the SMBIOS story is split across build time and run time:
                    disk serial prefix, battery/PSU). Apply by rebuilding with it merged into
                    config.env. Only needed when the profile's memory type/form factor differ
                    from the build you already have.
-  * profile.args — the per-VM `args:` line (-smbios type 0/1/2/3/4/17, -cpu ...). Works with
-                   any build, no rebuild. Sets board/BIOS/CPU strings and the type-17
+  * profile.args — the per-VM `args:` line (-smbios type 0/1/2/3/4/11/17, -cpu ...). Works
+                   with any build, no rebuild. Sets board/BIOS/CPU strings and the type-17
                    manufacturer/part/speed/serial (memory TYPE byte and FORM FACTOR are not
                    settable via -smbios, hence profile.env).
 
@@ -34,7 +34,7 @@ import uuid
 import importlib.util
 from pathlib import Path
 
-__version__ = "1.1.0"  # bump on every change to this script
+__version__ = "1.2.0"  # bump on every change to this script
 
 CHIPSET_SPEC = importlib.util.spec_from_file_location(
     "chipset_map", str(Path(__file__).with_name("chipset_map.py")))
@@ -494,6 +494,7 @@ def gen(platform, kind, host_sensors, pmu=True, tsc_pin=False, host_vendor="unkn
         f'-smbios type=2,manufacturer="{qemu_opt(board_vendor)}",product="{qemu_opt(board_model)}",version="1.0",serial={qemu_opt(board_serial)},asset={qemu_opt(board_asset)},location="System Board" '
         f'-smbios type=3,manufacturer="{qemu_opt(board_vendor)}",type={p["chassis"]},version="1.0",serial={qemu_opt(chassis_serial)},asset={qemu_opt(chassis_asset)},sku="{qemu_opt(board_model)}" '
         f'-smbios type=4,sock_pfx="{qemu_opt(p["socket"])}",manufacturer="{qemu_opt(p["cpu_vendor"])}",version="{qemu_opt(cpu)}",processor-id=0x{processor_id:08x} '
+        f'-smbios type=11,value="{qemu_opt(board_vendor)}",value="Board: {qemu_opt(board_model)}" '
         f'-smbios type=17,loc_pfx="DIMM",bank="BANK",manufacturer="{qemu_opt(mem_vendor)}",part="{qemu_opt(mem_part)}",speed={speed},serial={qemu_opt(serial17)},asset={qemu_opt(asset17)} '
         '-smbios type=41,designation="Onboard LAN",kind=ethernet,instance=1,pcidev=net0'
     )
@@ -527,6 +528,7 @@ def gen(platform, kind, host_sensors, pmu=True, tsc_pin=False, host_vendor="unkn
 
 
 def main():
+    print(f"gen-profile.py version {__version__}", flush=True)
     ap = argparse.ArgumentParser()
     ap.add_argument("--platform", choices=list(PLATFORMS))
     ap.add_argument("--kind", choices=["gaming", "neutral"], default="neutral")

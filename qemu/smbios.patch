@@ -1,9 +1,28 @@
---- a/hw/smbios/smbios.c	2026-11-25 02:19:06.604318669 +0800
-+++ b/hw/smbios/smbios.c	2026-11-25 02:29:08.014755090 +0800
-@@ -556,6 +556,92 @@
+--- a/hw/smbios/smbios.c
++++ b/hw/smbios/smbios.c
+@@ -109,6 +109,7 @@
+ static struct {
+     const char *loc_pfx, *bank, *manufacturer, *serial, *asset, *part;
+     uint16_t speed;
++    uint64_t size; /* MiB; zero preserves the machine-class default */
+ } type17;
+ 
+ static QEnumLookup type41_kind_lookup = {
+@@ -469,6 +470,10 @@
+         .name = "speed",
+         .type = QEMU_OPT_NUMBER,
+         .help = "maximum capable speed",
++    },{
++        .name = "size",
++        .type = QEMU_OPT_NUMBER,
++        .help = "DIMM size in MiB (zero uses the machine-class default)",
+     },
+     { /* end of list */ }
+ };
+@@ -556,6 +561,92 @@
  #define T9_BASE 0x900
  #define T11_BASE 0xe00
-
+ 
 +#define T8_BASE 0x800
 +#define T26_BASE 0x1A00
 +#define T27_BASE 0x1B00
@@ -93,7 +112,204 @@
  #define T16_BASE 0x1000
  #define T17_BASE 0x1100
  #define T19_BASE 0x1300
-@@ -875,6 +961,9 @@
+@@ -742,81 +833,138 @@
+     smbios_type4_count++;
+ }
+ 
++static void smbios_build_type_8_instance(unsigned instance,
++                                         const struct type8_instance *t8)
++{
++    SMBIOS_BUILD_TABLE_PRE(8, T8_BASE + instance, true);
++
++    SMBIOS_TABLE_SET_STR(8, internal_reference_str, t8->internal_reference);
++    SMBIOS_TABLE_SET_STR(8, external_reference_str, t8->external_reference);
++    /* most vendors seem to set this to None */
++    t->internal_connector_type = 0x0;
++    t->external_connector_type = t8->connector_type;
++    t->port_type = t8->port_type;
++
++    SMBIOS_BUILD_TABLE_POST;
++}
++
+ static void smbios_build_type_8_table(void)
+ {
++    static const struct type8_instance defaults[] = {
++        { .internal_reference = "J1A1", .external_reference = "PS/2 Keyboard",
++          .connector_type = 0x0f, .port_type = 0x0d },
++        { .internal_reference = "J1A2", .external_reference = "PS/2 Mouse",
++          .connector_type = 0x0f, .port_type = 0x0e },
++        { .internal_reference = "J2A1", .external_reference = "USB 3.2 Type-A 1",
++          .connector_type = 0x12, .port_type = 0x10 },
++        { .internal_reference = "J2A2", .external_reference = "USB 3.2 Type-A 2",
++          .connector_type = 0x12, .port_type = 0x10 },
++        { .internal_reference = "J3A1", .external_reference = "RJ-45 LAN",
++          .connector_type = 0x0b, .port_type = 0x1f },
++        { .internal_reference = "J4A1", .external_reference = "Line Out",
++          .connector_type = 0x1f, .port_type = 0x1d },
++        { .internal_reference = "J4A2", .external_reference = "Line In",
++          .connector_type = 0x1f, .port_type = 0x1d },
++    };
+     unsigned instance = 0;
+     struct type8_instance *t8;
+ 
+-    QTAILQ_FOREACH(t8, &type8, next) {
+-        SMBIOS_BUILD_TABLE_PRE(8, T0_BASE + instance, true);
+-
+-        SMBIOS_TABLE_SET_STR(8, internal_reference_str, t8->internal_reference);
+-        SMBIOS_TABLE_SET_STR(8, external_reference_str, t8->external_reference);
+-        /* most vendors seem to set this to None */
+-        t->internal_connector_type = 0x0;
+-        t->external_connector_type = t8->connector_type;
+-        t->port_type = t8->port_type;
++    if (QTAILQ_EMPTY(&type8)) {
++        for (instance = 0; instance < G_N_ELEMENTS(defaults); instance++) {
++            smbios_build_type_8_instance(instance, &defaults[instance]);
++        }
++        return;
++    }
+ 
+-        SMBIOS_BUILD_TABLE_POST;
++    QTAILQ_FOREACH(t8, &type8, next) {
++        smbios_build_type_8_instance(instance, t8);
+         instance++;
+     }
+ }
+ 
++static void smbios_build_type_9_instance(unsigned instance,
++                                         const struct type9_instance *t9,
++                                         Error **errp)
++{
++    SMBIOS_BUILD_TABLE_PRE(9, T9_BASE + instance, true);
++
++    SMBIOS_TABLE_SET_STR(9, slot_designation, t9->slot_designation);
++    t->slot_type = t9->slot_type;
++    t->slot_data_bus_width = t9->slot_data_bus_width;
++    t->current_usage = t9->current_usage;
++    t->slot_length = t9->slot_length;
++    t->slot_id = t9->slot_id;
++    t->slot_characteristics1 = t9->slot_characteristics1;
++    t->slot_characteristics2 = t9->slot_characteristics2;
++
++    if (t9->pcidev) {
++        PCIDevice *pdev = NULL;
++        int rc = pci_qdev_find_device(t9->pcidev, &pdev);
++        if (rc != 0) {
++            error_setg(errp,
++                       "No PCI device %s for SMBIOS type 9 entry %s",
++                       t9->pcidev, t9->slot_designation);
++            return;
++        }
++        /*
++         * We only handle the case were the device is attached to
++         * the PCI root bus. The general case is more complex as
++         * bridges are enumerated later and the table would need
++         * to be updated at this moment.
++         */
++        if (!pci_bus_is_root(pci_get_bus(pdev))) {
++            error_setg(errp,
++                       "Cannot create type 9 entry for PCI device %s: "
++                       "not attached to the root bus",
++                       t9->pcidev);
++            return;
++        }
++        t->segment_group_number = cpu_to_le16(0);
++        t->bus_number = pci_dev_bus_num(pdev);
++        t->device_number = pdev->devfn;
++    } else {
++        /*
++         * Per SMBIOS spec, For slots that are not of the PCI, AGP, PCI-X,
++         * or PCI-Express type that do not have bus/device/function
++         * information, 0FFh should be populated in the fields of Segment
++         * Group Number, Bus Number, Device/Function Number.
++         */
++        t->segment_group_number = 0xff;
++        t->bus_number = 0xff;
++        t->device_number = 0xff;
++    }
++
++    SMBIOS_BUILD_TABLE_POST;
++}
++
+ static void smbios_build_type_9_table(Error **errp)
+ {
++    static const struct type9_instance defaults[] = {
++        { .slot_designation = "PCIEX16", .slot_type = 0xaa,
++          .slot_data_bus_width = 0x0d, .current_usage = 0x04,
++          .slot_length = 0x04, .slot_id = 1 },
++        { .slot_designation = "PCIEX1", .slot_type = 0xa6,
++          .slot_data_bus_width = 0x08, .current_usage = 0x03,
++          .slot_length = 0x03, .slot_id = 2 },
++        { .slot_designation = "M.2 Socket 3", .slot_type = 0x17,
++          .slot_data_bus_width = 0x0a, .current_usage = 0x03,
++          .slot_length = 0x03, .slot_id = 3 },
++    };
+     unsigned instance = 0;
+     struct type9_instance *t9;
+ 
+-    QTAILQ_FOREACH(t9, &type9, next) {
+-        SMBIOS_BUILD_TABLE_PRE(9, T9_BASE + instance, true);
+-
+-        SMBIOS_TABLE_SET_STR(9, slot_designation, t9->slot_designation);
+-        t->slot_type = t9->slot_type;
+-        t->slot_data_bus_width = t9->slot_data_bus_width;
+-        t->current_usage = t9->current_usage;
+-        t->slot_length = t9->slot_length;
+-        t->slot_id = t9->slot_id;
+-        t->slot_characteristics1 = t9->slot_characteristics1;
+-        t->slot_characteristics2 = t9->slot_characteristics2;
+-
+-        if (t9->pcidev) {
+-            PCIDevice *pdev = NULL;
+-            int rc = pci_qdev_find_device(t9->pcidev, &pdev);
+-            if (rc != 0) {
+-                error_setg(errp,
+-                           "No PCI device %s for SMBIOS type 9 entry %s",
+-                           t9->pcidev, t9->slot_designation);
+-                return;
+-            }
+-            /*
+-             * We only handle the case were the device is attached to
+-             * the PCI root bus. The general case is more complex as
+-             * bridges are enumerated later and the table would need
+-             * to be updated at this moment.
+-             */
+-            if (!pci_bus_is_root(pci_get_bus(pdev))) {
+-                error_setg(errp,
+-                           "Cannot create type 9 entry for PCI device %s: "
+-                           "not attached to the root bus",
+-                           t9->pcidev);
+-                return;
+-            }
+-            t->segment_group_number = cpu_to_le16(0);
+-            t->bus_number = pci_dev_bus_num(pdev);
+-            t->device_number = pdev->devfn;
+-        } else {
+-            /*
+-             * Per SMBIOS spec, For slots that are not of the PCI, AGP, PCI-X,
+-             * or PCI-Express type that do not have bus/device/function
+-             * information, 0FFh should be populated in the fields of Segment
+-             * Group Number, Bus Number, Device/Function Number.
+-             */
+-            t->segment_group_number = 0xff;
+-            t->bus_number = 0xff;
+-            t->device_number = 0xff;
++    if (QTAILQ_EMPTY(&type9)) {
++        for (instance = 0; instance < G_N_ELEMENTS(defaults); instance++) {
++            smbios_build_type_9_instance(instance, &defaults[instance], errp);
+         }
++        return;
++    }
+ 
+-        SMBIOS_BUILD_TABLE_POST;
++    QTAILQ_FOREACH(t9, &type9, next) {
++        smbios_build_type_9_instance(instance, t9, errp);
++        if (errp && *errp) {
++            return;
++        }
+         instance++;
+     }
+ }
+@@ -875,6 +1023,9 @@
  static void smbios_build_type_17_table(unsigned instance, uint64_t size)
  {
      char loc_str[128];
@@ -101,9 +317,9 @@
 +    char asset_str[128];
 +    char bank_str[128];
      uint64_t size_mb;
-
+ 
      SMBIOS_BUILD_TABLE_PRE(17, T17_BASE + instance, true); /* required */
-@@ -895,14 +984,17 @@
+@@ -895,14 +1046,17 @@
      t->form_factor = 0x09; /* DIMM */
      t->device_set = 0; /* Not in a set */
      snprintf(loc_str, sizeof(loc_str), "%s %d", type17.loc_pfx, instance);
@@ -124,10 +340,39 @@
      SMBIOS_TABLE_SET_STR(17, part_number_str, type17.part);
      t->attributes = 0; /* Unknown */
      t->configured_clock_speed = t->speed; /* reuse value for max speed */
-@@ -1167,6 +1259,10 @@
+@@ -1103,6 +1257,7 @@
+ {
+     unsigned i, dimm_cnt, offset;
+     MachineClass *mc = MACHINE_GET_CLASS(ms);
++    uint64_t dimm_size = mc->smbios_memory_device_size;
+     ERRP_GUARD();
+ 
+     assert(ep_type == SMBIOS_ENTRY_POINT_TYPE_32 ||
+@@ -1133,12 +1288,15 @@
+     smbios_build_type_9_table(errp);
+     smbios_build_type_11_table();
+ 
+-#define GET_DIMM_SZ ((i < dimm_cnt - 1) ? mc->smbios_memory_device_size \
+-    : ((current_machine->ram_size - 1) % mc->smbios_memory_device_size) + 1)
++    if (type17.size) {
++        dimm_size = type17.size * MiB;
++    }
++
++#define GET_DIMM_SZ ((i < dimm_cnt - 1) ? dimm_size \
++    : ((current_machine->ram_size - 1) % dimm_size) + 1)
+ 
+-    dimm_cnt = QEMU_ALIGN_UP(current_machine->ram_size,
+-                             mc->smbios_memory_device_size) /
+-               mc->smbios_memory_device_size;
++    /* ram_size is nonzero; this form cannot overflow while rounding up. */
++    dimm_cnt = (current_machine->ram_size - 1) / dimm_size + 1;
+ 
+     /*
+      * The offset determines if we need to keep additional space between
+@@ -1167,6 +1325,10 @@
       */
      assert((mem_array_size + offset) < (T32_BASE - T19_BASE));
-
+ 
 +	smbios_build_type_26_table(0, "CPU Vcore", 0x63);
 +	smbios_build_type_27_table(0, "CPU Fan", 0x63);
 +	smbios_build_type_28_table(0, "CPU Temperature", 0x63);
@@ -135,3 +380,16 @@
      smbios_build_type_32_table();
      smbios_build_type_38_table();
      smbios_build_type_41_table(errp);
+@@ -1544,6 +1706,12 @@
+             save_opt(&type17.asset, opts, "asset");
+             save_opt(&type17.part, opts, "part");
+             type17.speed = qemu_opt_get_number(opts, "speed", 0);
++            type17.size = qemu_opt_get_number(opts, "size", 0);
++            if (type17.size > UINT64_MAX / MiB) {
++                error_setg(errp, "SMBIOS type 17 DIMM size is too large");
++                type17.size = 0;
++                return;
++            }
+             return;
+         case 41: {
+             struct type41_instance *t41_i;

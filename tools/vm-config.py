@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Render a coherent Strong-real PVE main section without touching snapshots."""
-__version__ = "1.6.0"  # bump on every change to this script
+__version__ = "1.7.0"  # bump on every change to this script
 import argparse
 import importlib.util
 import json
@@ -221,7 +221,12 @@ def render(text, profile, sizes, acpi_dir, fragment_args="", allow_inexact=False
     if not any(re.match(r"hostpci\d+:", line) and "00:02.0" in line for line in main):
         put(main, "vga", "std")
 
-    args = profile["args"]
+    # QEMU's q35 default is fixed at 16 GiB per SMBIOS DIMM. Pass the size selected above so
+    # type 16/type 17 describe the same number of modules as this VM's memory configuration.
+    args, type17_count = re.subn(
+        r"(-smbios type=17,)", rf"\g<1>size={module_mb},", profile["args"])
+    if type17_count != 1:
+        raise ValueError("Strong-real profile requires exactly one SMBIOS type 17 template")
     for path in summary.get("smbios_files", []):
         args += " -smbios file=" + shlex.quote(path)
     if summary["host_vendor"] == "intel":
@@ -241,6 +246,7 @@ def render(text, profile, sizes, acpi_dir, fragment_args="", allow_inexact=False
 
 
 def main_cli():
+    print(f"vm-config.py version {__version__}", flush=True)
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
     parser.add_argument("--profile")

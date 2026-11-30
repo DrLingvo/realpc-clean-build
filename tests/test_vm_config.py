@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 import importlib.util
+import io
 import json
 import shlex
+import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -134,6 +138,41 @@ args: snapshot-must-not-change
         self.assertEqual(VM.choose_dimm_mb(65536), 32768)  # 2x32 GiB
         self.assertIsNone(VM.choose_dimm_mb(1500))
         self.assertIsNone(VM.choose_dimm_mb(0))
+
+    def test_selected_dimm_size_is_passed_to_qemu(self):
+        for memory, module in ((8192, 8192), (16384, 16384),
+                               (32768, 32768), (65536, 32768)):
+            with self.subTest(memory=memory):
+                result = VM.render(self.config.replace("memory: 16384", f"memory: {memory}"),
+                                   profile(), self.sizes, "/acpi")
+                args = shlex.split(next(line[6:] for line in result.splitlines()
+                                        if line.startswith("args: ")))
+                type17 = [arg for arg in args if arg.startswith("type=17,")]
+                self.assertEqual(len(type17), 1)
+                self.assertIn(f"size={module},", type17[0] + ",")
+
+    def test_type17_template_is_required_exactly_once(self):
+        for suffix in ("", " -smbios type=17,loc_pfx=DIMM"):
+            with self.subTest(suffix=suffix):
+                generated = profile()
+                if suffix:
+                    generated["args"] += suffix
+                else:
+                    generated["args"] = generated["args"].replace(
+                        "-smbios type=17,", "-smbios type=99,")
+                with self.assertRaisesRegex(ValueError, "exactly one SMBIOS type 17"):
+                    VM.render(self.config, generated, self.sizes, "/acpi")
+
+    def test_startup_prints_script_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "vm.conf"
+            config.write_text("")
+            output = io.StringIO()
+            argv = ["vm-config.py", "--config", str(config), "--resize-up"]
+            with mock.patch.object(sys, "argv", argv), redirect_stdout(output):
+                VM.main_cli()
+        self.assertEqual(VM.__version__, "1.7.0")
+        self.assertEqual(output.getvalue().splitlines()[0], "vm-config.py version 1.7.0")
 
     def test_cdrom_is_preserved_without_a_disk_size_query(self):
         for cdrom in ("none,media=cdrom", "local:iso/windows.iso,media=cdrom"):
