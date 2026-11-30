@@ -62,12 +62,15 @@ args: snapshot-must-not-change
             self.assertIn(setting, result)
         args = shlex.split(next(line[6:] for line in result.splitlines()
                                 if line.startswith("args: ")))
-        disk_set = args[args.index("-set") + 1]
+        disk_sets = [args[i + 1] for i, a in enumerate(args)
+                     if a == "-set" and args[i + 1].startswith("device.sata0.")]
         expected = VM.DISK.disk_identity("100", "sata0", 500107862016)
         self.assertEqual(expected["bytes"], 500107862016)
-        self.assertTrue(disk_set.startswith(
-            f"device.sata0.model={expected['model']},serial="))
-        self.assertIn(f",version={expected['firmware']},wwn=0x", disk_set)
+        # Each ATA property is its own -set; the model must not carry serial/ver/wwn.
+        self.assertIn(f"device.sata0.model={expected['model']}", disk_sets)
+        self.assertIn(f"device.sata0.serial={expected['serial']}", disk_sets)
+        self.assertIn(f"device.sata0.ver={expected['firmware']}", disk_sets)
+        self.assertTrue(any(s.startswith("device.sata0.wwn=0x") for s in disk_sets))
         self.assertIn("[snapshot]\nargs: snapshot-must-not-change\n", result)
         self.assertIn('version="' + HOST_CPU + '"', result)
         topology = generated["summary"]["topology"]
@@ -191,8 +194,8 @@ args: snapshot-must-not-change
             argv = ["vm-config.py", "--config", str(config), "--resize-up"]
             with mock.patch.object(sys, "argv", argv), redirect_stdout(output):
                 VM.main_cli()
-        self.assertEqual(VM.__version__, "1.8.0")
-        self.assertEqual(output.getvalue().splitlines()[0], "vm-config.py version 1.8.0")
+        self.assertEqual(VM.__version__, "1.9.0")
+        self.assertEqual(output.getvalue().splitlines()[0], "vm-config.py version 1.9.0")
 
     def test_cdrom_is_preserved_without_a_disk_size_query(self):
         for cdrom in ("none,media=cdrom", "local:iso/windows.iso,media=cdrom"):
@@ -258,10 +261,11 @@ args: snapshot-must-not-change
         result = VM.render(self.config, gen, sizes, ACPI, "", allow_inexact=True)
         args = shlex.split(next(line[6:] for line in result.splitlines()
                                 if line.startswith("args: ")))
-        disk_set = args[args.index("-set") + 1]
-        self.assertTrue(disk_set.startswith("device.sata0.model="))
-        for field in ("model=", "serial=", "version=", "wwn="):
-            self.assertIn(field, disk_set)
+        disk_sets = [args[i + 1] for i, a in enumerate(args)
+                     if a == "-set" and args[i + 1].startswith("device.sata0.")]
+        for prop in ("model", "serial", "ver", "wwn"):
+            self.assertTrue(any(s.startswith(f"device.sata0.{prop}=") for s in disk_sets),
+                            f"missing -set for device.sata0.{prop}")
 
 
 class DiskResizeTest(unittest.TestCase):

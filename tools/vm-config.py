@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Render a coherent Strong-real PVE main section without touching snapshots."""
-__version__ = "1.8.0"  # bump on every change to this script
+__version__ = "1.9.0"  # bump on every change to this script
 import argparse
 import importlib.util
 import json
@@ -200,8 +200,8 @@ def render(text, profile, sizes, acpi_dir, fragment_args="", allow_inexact=False
         value = current[old_key]
         put(main, old_key, None)
         put(main, key, value)
-        properties = f"device.{key}." + DISK.qemu_properties(identity)
-        disk_args.append("-set " + shlex.quote(properties))
+        for prop, value in DISK.qemu_properties(identity):
+            disk_args.append("-set " + shlex.quote(f"device.{key}.{prop}={value}"))
 
     put(main, "machine", "q35")
     put(main, "bios", "ovmf")

@@ -7,7 +7,7 @@ import re
 import shlex
 import sys
 
-__version__ = "1.3.0"  # bump on every change to this script
+__version__ = "1.4.0"  # bump on every change to this script
 
 BAD_OUIS = {"52:54:00", "BC:24:11"}
 BAD_ARGS = ("virtio", "spice", "qemu-xhci", "pvpanic", "pcie-pci-bridge")
@@ -104,10 +104,12 @@ def lint(text, profile, require_files=True):
     disks = sorted(key for key in current if re.fullmatch(r"(?:sata|scsi|virtio)\d+", key))
     for key in disks:
         require(errors, key.startswith("sata"), f"disk {key} is not SATA")
-        prop = next((args[i + 1] for i, token in enumerate(args[:-1])
-                     if token == "-set" and args[i + 1].startswith("device." + key + ".")), "")
-        for field in ("model=", "serial=", "version=", "wwn="):
-            require(errors, field in prop, f"{key} ATA identity lacks {field}")
+        # Each ATA property is now its own -set (device.KEY.model=, .serial=, .ver=, .wwn=).
+        props = [args[i + 1] for i, token in enumerate(args[:-1])
+                 if token == "-set" and args[i + 1].startswith("device." + key + ".")]
+        for field in ("model=", "serial=", "ver=", "wwn="):
+            require(errors, any(("." + field) in p for p in props),
+                    f"{key} ATA identity lacks {field}")
     try:
         memory = int(current["memory"])
         require(errors, choose_dimm_mb(memory) is not None,
