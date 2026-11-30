@@ -73,6 +73,7 @@ DefinitionBlock ("", "SSDT", 2, "ALASKA", "A M I   ", 0x00000001)
             Method (_TC2, 0, NotSerialized) { Return (0x05) }
             Method (_TSP, 0, NotSerialized) { Return (0x0A) }
             Method (_TZP, 0, NotSerialized) { Return (0x012C) }
+            Method (_AC0, 0, NotSerialized) { Return (0x0FA0) }
             Name (_AL0, Package (0x01) { FAN0 })
         }
 
@@ -91,6 +92,7 @@ DefinitionBlock ("", "SSDT", 2, "ALASKA", "A M I   ", 0x00000001)
             Method (_TC2, 0, NotSerialized) { Return (0x05) }
             Method (_TSP, 0, NotSerialized) { Return (0x0A) }
             Method (_TZP, 0, NotSerialized) { Return (0x012C) }
+            Method (_AC0, 0, NotSerialized) { Return (0x0FA0) }
             Name (_AL1, Package (0x01) { FAN1 })
         }
     }
