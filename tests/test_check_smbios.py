@@ -60,7 +60,38 @@ class EntryPointTest(unittest.TestCase):
         self.assertTrue(any("checksum" in error for error in errors))
 
 
+def type8_table(internal_connector=0):
+    ports = [
+        ("J1A1", "PS/2 Keyboard", 0x0f, 0x0d),
+        ("J1A2", "PS/2 Mouse", 0x0f, 0x0e),
+        ("J2A1", "USB 3.2 Type-A 1", 0x12, 0x10),
+        ("J2A2", "USB 3.2 Type-A 2", 0x12, 0x10),
+        ("J3A1", "RJ-45 LAN", 0x0b, 0x1f),
+        ("J4A1", "Line Out", 0x1f, 0x1d),
+        ("J4A2", "Line In", 0x1f, 0x1d),
+    ]
+    records = []
+    for instance, (internal, external, connector, port) in enumerate(ports):
+        body = struct.pack("<BBHBBBBB", 8, 9, 0x800 + instance,
+                           1, internal_connector, 2, connector, port)
+        records.append(body + f"{internal}\0{external}\0\0".encode("ascii"))
+    records.append(struct.pack("<BBH", 127, 4, 0xffff) + b"\0\0")
+    return b"".join(records)
+
+
+def type8_errors(raw):
+    return [error for error in MODULE.audit_smbios(b"", raw, 32768, 1)
+            if "type 8" in error]
+
+
 class StructureTest(unittest.TestCase):
+    def test_type8_uses_dmtf_reference_and_connector_offsets(self):
+        self.assertEqual(type8_errors(type8_table()), [])
+
+    def test_type8_rejects_nonzero_internal_connector(self):
+        errors = type8_errors(type8_table(internal_connector=1))
+        self.assertIn("SMBIOS type 8 instance 0 has an internal connector", errors)
+
     def test_extended_dimm_size_is_decoded_in_mib(self):
         record = {"body": bytearray(0x24)}
         struct.pack_into("<H", record["body"], 0x0c, 0x7fff)

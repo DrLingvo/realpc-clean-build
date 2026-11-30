@@ -162,9 +162,9 @@ def audit_smbios(anchor, table_data, memory_mb, expected_dimm_count):
         require(len(body) == 0x09, f"SMBIOS type 8 instance {instance} has an invalid length")
         if len(body) != 0x09:
             continue
-        actual = (table_string(record, 4), table_string(record, 5), body[7], body[8])
+        actual = (table_string(record, 4), table_string(record, 6), body[7], body[8])
         require(actual == expected, f"SMBIOS type 8 instance {instance} has wrong DMTF fields")
-        require(body[6] == 0, f"SMBIOS type 8 instance {instance} has an internal connector")
+        require(body[5] == 0, f"SMBIOS type 8 instance {instance} has an internal connector")
         require(record["handle"] == 0x800 + instance,
                 f"SMBIOS type 8 instance {instance} has a wrong handle")
 
