@@ -29,6 +29,17 @@ DefinitionBlock ("", "SSDT", 2, "ALASKA", "A M I   ", 0x00000001)
                 STAT,   32
             }
         }
+
+        // al-khaser's generic "ACPI table strings" check enumerates the RSDT/XSDT tables (not
+        // the DSDT) and flags a VM when the expected motherboard device IDs are absent. QEMU puts
+        // its power/sleep buttons only in the DSDT, so these IDs never appear in an enumerated
+        // table. Declare them here as inert stubs (string _HID so the ID is ASCII-visible, _STA 0
+        // so they do not activate or clash with the firmware's real objects).
+        Device (RPIC) { Name (_HID, "PNP0000") Name (_STA, Zero) }
+        Device (RPWB) { Name (_HID, "PNP0C0C") Name (_STA, Zero) }
+        Device (RSLB) { Name (_HID, "PNP0C0E") Name (_STA, Zero) }
+        Device (RWMI) { Name (_HID, "PNP0C14") Name (_STA, Zero) }
+        Device (RPMC) { Name (_HID, "PNP0D80") Name (_STA, Zero) }
     }
 
     Scope (\_TZ)
