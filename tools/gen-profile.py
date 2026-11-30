@@ -34,7 +34,7 @@ import uuid
 import importlib.util
 from pathlib import Path
 
-__version__ = "1.2.0"  # bump on every change to this script
+__version__ = "1.3.0"  # bump on every change to this script
 
 CHIPSET_SPEC = importlib.util.spec_from_file_location(
     "chipset_map", str(Path(__file__).with_name("chipset_map.py")))
@@ -623,8 +623,10 @@ def main():
     if a.vmid:
         summary["vmid"] = a.vmid
     with open(jsonp, "w") as f:
-        json.dump({"summary": summary, "env": env, "args": args}, f,
-                  indent=2, sort_keys=True)
+        # tools_version lets configvm detect a profile built by an older gen-profile and
+        # regenerate it, instead of silently reusing a stale profile.args after a tools update.
+        json.dump({"summary": summary, "env": env, "args": args,
+                   "tools_version": __version__}, f, indent=2, sort_keys=True)
         f.write("\n")
 
     print(f"Platform: {summary['platform']} ({summary['kind']}, {a.cpu_source})")

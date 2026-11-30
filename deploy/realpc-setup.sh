@@ -54,7 +54,7 @@ CFG_SOURCE_ASSET="SOURCE-COMMIT"
 
 set -uo pipefail
 
-SCRIPT_VERSION="1.9.0"  # shown at startup; bump on every change to this script
+SCRIPT_VERSION="1.10.0"  # shown at startup; bump on every change to this script
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SELF_NAME%.*}"
@@ -980,7 +980,30 @@ configvm(){ need_root
   rm -rf "$tools_dir"; mkdir -p "$tools_dir" "$profile_dir"
   tar --no-same-owner -xzf "$WORKDIR/$CFG_VM_TOOLS_ASSET" -C "$tools_dir" \
     || die "Could not unpack verified VM tools"
-  if [[ ! -f "$profile_dir/profile.json" ]]; then
+  # Regenerate the saved profile when it is missing or was produced by an older gen-profile.
+  # Reusing a stale profile.args silently drops new per-VM tells after a tools update.
+  local want_ver have_ver=""
+  want_ver=$(python3 -I - "$tools_dir/gen-profile.py" <<'PY'
+import re, sys
+m = re.search(r'__version__\s*=\s*"([^"]+)"', open(sys.argv[1], encoding="utf-8").read())
+print(m.group(1) if m else "")
+PY
+)
+  if [[ -f "$profile_dir/profile.json" ]]; then
+    have_ver=$(python3 -I - "$profile_dir/profile.json" <<'PY'
+import json, sys
+try:
+    print(json.load(open(sys.argv[1], encoding="utf-8")).get("tools_version", ""))
+except Exception:
+    print("")
+PY
+)
+  fi
+  if [[ ! -f "$profile_dir/profile.json" || "$have_ver" != "$want_ver" ]]; then
+    [[ -f "$profile_dir/profile.json" ]] && \
+      info "VM profile built by gen-profile ${have_ver:-<unknown>}; tools are ${want_ver:-<unknown>} — regenerating."
+    rm -f "$profile_dir"/profile.json "$profile_dir"/profile.env \
+          "$profile_dir"/profile.args "$profile_dir"/profile.conf
     generate_host_profile "$tools_dir" "$profile_dir" "$VMID" \
       || die "Could not generate a host-truth profile; verify the host socket or pass --socket explicitly"
   fi

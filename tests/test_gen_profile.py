@@ -121,9 +121,9 @@ Processor Information
         with mock.patch.object(sys, "argv", ["gen-profile.py", "--list"]), \
                 redirect_stdout(output):
             MODULE.main()
-        self.assertEqual(MODULE.__version__, "1.2.0")
+        self.assertEqual(MODULE.__version__, "1.3.0")
         self.assertEqual(output.getvalue().splitlines()[0],
-                         "gen-profile.py version 1.2.0")
+                         "gen-profile.py version 1.3.0")
 
     def test_smbios_commas_are_escaped_for_qemu_option_parser(self):
         _, args, _, _, _ = MODULE.gen(
@@ -196,6 +196,8 @@ class SocketInferenceTest(unittest.TestCase):
             data = json.loads((Path(out) / "profile.json").read_text())
             self.assertEqual(data["summary"]["socket"], "LGA1200")
             self.assertEqual(data["summary"]["platform"], "intel_desktop_lga1200")
+            # configvm reads tools_version to decide whether to regenerate a stale profile.
+            self.assertEqual(data["tools_version"], MODULE.__version__)
 
     def test_explicit_socket_is_never_overridden_by_cpu(self):
         """--socket wins even if the CPU map would infer a different socket."""
