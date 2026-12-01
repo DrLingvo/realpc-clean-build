@@ -21,6 +21,9 @@ class AcpiRecipeTest(unittest.TestCase):
         # The q35 pci-bridge (DEV_0001) also carries VEN_1B36 and is rebranded too.
         self.assertIn("pci_bridge_dev.c", recipe)
         self.assertIn("k->device_id = 0x244e;", recipe)
+        # std-vga rebranded off QEMU 0x1234 to a real ASPEED VGA (display class untouched).
+        self.assertIn("vga-pci.c", recipe)
+        self.assertIn("k->vendor_id = 0x1a03;", recipe)
 
     def test_qtest_checks_actual_sensor_devices_not_unimplemented_template_ids(self):
         check = (ROOT / "tests" / "check.py").read_text(encoding="utf-8")

@@ -128,6 +128,12 @@ S 's/k->device_id = PCI_DEVICE_ID_REDHAT_PCIE_RP;/k->device_id = 0x1901;/' hw/pc
 # Rebrand that model's identity to a real Intel PCI-to-PCI bridge for the same reason.
 S 's/k->vendor_id = PCI_VENDOR_ID_REDHAT;/k->vendor_id = 0x8086;/' hw/pci-bridge/pci_bridge_dev.c
 S 's/k->device_id = PCI_DEVICE_ID_REDHAT_BRIDGE;/k->device_id = 0x244e;/' hw/pci-bridge/pci_bridge_dev.c
+# std-vga advertises QEMU vendor 0x1234 (al-khaser/vmaware PCI tell, audit PCI-LIVE). Rebrand only
+# this display model's identity to a real ASPEED VGA (0x1a03:0x2000); the display class stays
+# 0x030000 so Windows' Basic Display Adapter still binds and the screen works. Not the global
+# PCI_VENDOR_ID_QEMU define (strong-pci-ids.sh would also hit virtio and is left off by default).
+S 's/k->vendor_id = PCI_VENDOR_ID_QEMU;/k->vendor_id = 0x1a03;/' hw/display/vga-pci.c
+S 's/k->device_id = PCI_DEVICE_ID_QEMU_VGA;/k->device_id = 0x2000;/' hw/display/vga-pci.c
 S 's/build_append_int_noprefix(tbl, 0 \/\* Unspecified \*\/, 1);/build_append_int_noprefix(tbl, 1 \/\* Desktop \*\/, 1);/' hw/acpi/aml-build.c # Desktop power profile; zero is a QEMU indicator.
 S 's/rev = 3/rev = 4/g' hw/i386/acpi-build.c # Most VMs use an older-style FADT of length 244  bytes (revision  3), cutting off before the Sleep Control/Status registers and Hypervisor ID
 S 's/fadt.rev = 1/fadt.rev = 4/g' hw/i386/acpi-build.c # Most VMs use an older-style FADT of length 244  bytes (revision  3), cutting off before the Sleep Control/Status registers and Hypervisor ID
