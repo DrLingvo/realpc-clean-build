@@ -72,6 +72,16 @@ if [ "$STRONG_PCI_IDS" = 1 ]; then
   S "s/^    0x1234,/    ${STDVGA_VENDOR},/" OvmfPkg/QemuVideoDxe/Driver.c
   S "s/^    0x1af4,/    ${VIRTIO_VENDOR},/" OvmfPkg/QemuVideoDxe/Driver.c
   S "s/^    0x15ad,/    ${VIRTIO_VENDOR},/" OvmfPkg/QemuVideoDxe/Driver.c
+else
+  # Default path: the QEMU build rebrands std-vga to a real ASPEED VGA (0x1a03:0x2000) in
+  # hw/display/vga-pci.c (unconditionally). OVMF's own UEFI video driver, QemuVideoDxe, binds by
+  # BOTH vendor AND device id (gQemuVideoCardList), so it must recognise the SAME rebranded ids --
+  # otherwise OVMF cannot drive the display and the UEFI boot screen stays blank ("Guest has not
+  # initialized display yet"); only Windows' class-bound Basic Display comes up later. Rebrand both
+  # std-vga card entries (VGA + secondary) to the ASPEED ids. Note the device id must change too:
+  # the STRONG path above only rewrites the vendor, which would not match our 0x2000 device.
+  S 's/^    0x1234,/    0x1a03,/g' OvmfPkg/QemuVideoDxe/Driver.c
+  S 's/^    0x1111,/    0x2000,/g' OvmfPkg/QemuVideoDxe/Driver.c
 fi
 
 # ---- SMBIOS over-read hardening (al-khaser qemu_firmware_SMBIOS / vmaware firmware) ----
