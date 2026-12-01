@@ -74,5 +74,20 @@ if [ "$STRONG_PCI_IDS" = 1 ]; then
   S "s/^    0x15ad,/    ${VIRTIO_VENDOR},/" OvmfPkg/QemuVideoDxe/Driver.c
 fi
 
+# ---- SMBIOS over-read hardening (al-khaser qemu_firmware_SMBIOS / vmaware firmware) ----
+# Windows copies the SMBIOS structure table from EntryPointStructure->TableAddress up to the
+# reported table length (observed in-guest as 0xFFFE), far past the real ~1.7 KB of structures,
+# and al-khaser scans the whole blob for "QEMU". The bytes past the real table are leftover
+# firmware memory that happens to contain a stray "QEMU". SmbiosDxe allocates only
+# EFI_SIZE_TO_PAGES(TableLength) (~4 KB) for the table, so the over-read spills into adjacent
+# memory. Allocate the full 16-bit maximum (SMBIOS_TABLE_MAX_LENGTH, 64 KB) and zero it before
+# assembling, so any over-read within the reported length lands on zeros. The entry-point length
+# field is left unchanged, so structures and standards-compliant parsers are unaffected.
+SMB=MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.c
+S 's/EFI_SIZE_TO_PAGES (EntryPointStructure->TableLength)/EFI_SIZE_TO_PAGES (SMBIOS_TABLE_MAX_LENGTH)/g' "$SMB"
+S 's/EFI_SIZE_TO_PAGES (Smbios30EntryPointStructure->TableMaximumSize)/EFI_SIZE_TO_PAGES (SMBIOS_TABLE_MAX_LENGTH)/g' "$SMB"
+S 's#  ASSERT (EntryPointStructure->TableAddress != 0);#  ASSERT (EntryPointStructure->TableAddress != 0);\n  ZeroMem ((VOID *)(UINTN)EntryPointStructure->TableAddress, EFI_PAGES_TO_SIZE (mPreAllocatedPages));#' "$SMB"
+S 's#  ASSERT (Smbios30EntryPointStructure->TableAddress != 0);#  ASSERT (Smbios30EntryPointStructure->TableAddress != 0);\n  ZeroMem ((VOID *)(UINTN)Smbios30EntryPointStructure->TableAddress, EFI_PAGES_TO_SIZE (mPre64BitAllocatedPages));#' "$SMB"
+
 [ "$FAILED" -eq 0 ] || { echo "edk2 anti-detection: some edits did not apply" >&2; exit 1; }
 echo "edk2 anti-detection: all edits applied"
