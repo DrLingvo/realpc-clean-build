@@ -25,20 +25,23 @@ import subprocess
 import sys
 import tempfile
 
-__version__ = "1.0.0"  # bump on every change to this script
+__version__ = "1.1.0"  # bump on every change to this script
 
 # ============================== CONFIG ==============================
 CONFIG = {
-    # Secure Boot variables removed by the strip. Both the active keys and the
-    # firmware's "*Default" offer-variants (what vmaware's nvram() reads).
-    "STRIP_VARS": [
-        "PK", "KEK", "db", "dbx",
+    # Hypervisor-specific UEFI variables to remove. NOTE the active Secure Boot keys
+    # PK/KEK/db/dbx are deliberately NOT here: vmaware's nvram() flags their ABSENCE, so they
+    # must stay present (use --mode import to (re)enroll a vendor's keys). Removed here are the
+    # OVMF/"Red Hat" default-offer variants (the PKDefault "red hat" tell) and QEMU/OVMF vars.
+    "REMOVE_VARS": [
         "PKDefault", "KEKDefault", "dbDefault", "dbxDefault",
+        "OvmfPlatformConfig", "QemuKernelLoaderFsMedia", "QemuKernelLoaderCb", "KernelOptions",
     ],
     # Any variable whose name starts with one of these is also deleted (vmaware flags VMM*).
     "FLAG_PREFIXES": ["VMM"],
-    # Force SecureBootEnable to off during a strip (set False to leave it alone).
-    "DISABLE_SECURE_BOOT": True,
+    # Secure Boot need not be enforced (vmaware only wants PK/KEK/db/dbx present), so leave
+    # SecureBootEnable alone by default. --disable-secure-boot forces it off when wanted.
+    "DISABLE_SECURE_BOOT": False,
     # Owner GUID stamped on certs enrolled by --import (any valid GUID; not a tell on its own).
     "OWNER_GUID": "a0baa8a3-041d-48a8-bc87-c36d121b5e3d",
     # External tools.
@@ -115,10 +118,11 @@ def cert_arg(path, tmpdir):
     return path
 
 
-def build_strip_ops(src_path):
-    """virt-fw-vars operation args (no -i/-o/--inplace) for a strip."""
+def build_identity_ops(src_path):
+    """virt-fw-vars delete ops that remove the hypervisor-specific NVRAM vars while leaving the
+    active Secure Boot keys (PK/KEK/db/dbx) in place. Deleting an absent var is a no-op."""
     ops = []
-    for var in CONFIG["STRIP_VARS"]:
+    for var in CONFIG["REMOVE_VARS"]:
         ops += ["-d", var]
     for name in enumerate_var_names(src_path):
         if any(name.startswith(p) for p in CONFIG["FLAG_PREFIXES"]):
@@ -151,14 +155,16 @@ def apply_to_raw(raw_path, ops, dry):
 def main():
     p = argparse.ArgumentParser(description="Clean up / enroll UEFI Secure Boot keys in an OVMF VARS store.")
     p.add_argument("--version", action="version", version=f"efivars.py version {__version__}")
-    p.add_argument("--mode", choices=["strip", "import"], default="strip",
-                   help="strip (remove SB platform keys + VMM* vars) or import (enroll vendor keys)")
+    p.add_argument("--mode", choices=["identity", "import"], default="identity",
+                   help="identity (remove hypervisor NVRAM vars, keep SB keys present) or "
+                        "import (identity + enroll vendor PK/KEK/db/dbx)")
     tgt = p.add_mutually_exclusive_group(required=True)
     tgt.add_argument("--template", help="raw OVMF_VARS .fd template to operate on")
     tgt.add_argument("--efidisk", help="VM efidisk image (qcow2 or raw); stop the VM first")
     p.add_argument("-o", "--output", help="output file for --template (default: in place)")
     p.add_argument("--flag-prefixes", help="comma-separated name prefixes to delete (default from CONFIG)")
-    p.add_argument("--keep-secure-boot", action="store_true", help="do not force SecureBootEnable off")
+    p.add_argument("--disable-secure-boot", action="store_true",
+                   help="also force SecureBootEnable off (not required; vmaware only wants the keys present)")
     # import options
     p.add_argument("--pk", help="PK cert (pem/der/esl)")
     p.add_argument("--kek", nargs="+", help="KEK cert(s) (pem/der/esl)")
@@ -172,22 +178,21 @@ def main():
 
     if args.flag_prefixes is not None:
         CONFIG["FLAG_PREFIXES"] = [x for x in args.flag_prefixes.split(",") if x]
-    if args.keep_secure_boot:
-        CONFIG["DISABLE_SECURE_BOOT"] = False
+    if args.disable_secure_boot:
+        CONFIG["DISABLE_SECURE_BOOT"] = True
 
     need(CONFIG["VIRT_FW_VARS"])
 
     with tempfile.TemporaryDirectory() as tmpdir:
+        # identity cleanup always runs (reads the source to enumerate VMM* vars); import adds
+        # vendor-key enrollment on top so PK/KEK/db/dbx are present afterwards.
+        src = args.template or args.efidisk
+        probe = src
+        if args.efidisk:
+            probe = _raw_view(args.efidisk, tmpdir, dry=args.dry_run) or src
+        ops = build_identity_ops(probe)
         if args.mode == "import":
-            ops = build_import_ops(args, tmpdir)
-        else:
-            # strip needs to read the source to enumerate VMM* vars
-            src = args.template or args.efidisk
-            probe = src
-            if args.efidisk:
-                # enumerate from a raw view if the efidisk is qcow2
-                probe = _raw_view(args.efidisk, tmpdir, dry=args.dry_run) or src
-            ops = build_strip_ops(probe)
+            ops += build_import_ops(args, tmpdir)
 
         if args.template:
             out = args.output or args.template
