@@ -34,7 +34,7 @@ import uuid
 import importlib.util
 from pathlib import Path
 
-__version__ = "1.4.0"  # bump on every change to this script
+__version__ = "1.5.0"  # bump on every change to this script
 
 CHIPSET_SPEC = importlib.util.spec_from_file_location(
     "chipset_map", str(Path(__file__).with_name("chipset_map.py")))
@@ -473,8 +473,12 @@ def gen(platform, kind, host_sensors, pmu=True, tsc_pin=False, host_vendor="unkn
     # frequency. pmu=on turns on KVM's in-guest PMU so CPUID.0AH is non-zero (its absence is
     # a VM tell). tsc-frequency pins the reported/measured TSC rate to the claimed model's
     # base clock (opt-in; see the warning in main()).
+    # invtsc exposes CPUID.80000007H:EDX.invtsc (invariant TSC), which every modern physical
+    # CPU reports; it also keeps the guest TSC stable, reducing the jitter that timing-based
+    # hypervisor checks look for. Real hardware has it, so expose it unconditionally.
     cpu_opts = ["host", "host-cache-info=on", "hypervisor=off",
-                "vmware-cpuid-freq=false", "enforce=false", "host-phys-bits=true"]
+                "vmware-cpuid-freq=false", "enforce=false", "host-phys-bits=true",
+                "invtsc"]
     if pmu:
         cpu_opts.append("pmu=on")
     tsc_hz = cpu_base_hz(cpu) if tsc_pin else None
@@ -496,7 +500,10 @@ def gen(platform, kind, host_sensors, pmu=True, tsc_pin=False, host_vendor="unkn
         f'-smbios type=4,sock_pfx="{qemu_opt(p["socket"])}",manufacturer="{qemu_opt(p["cpu_vendor"])}",version="{qemu_opt(cpu)}",processor-id=0x{processor_id:08x} '
         f'-smbios type=11,value="{qemu_opt(board_vendor)}",value="Board: {qemu_opt(board_model)}" '
         f'-smbios type=17,loc_pfx="DIMM",bank="BANK",manufacturer="{qemu_opt(mem_vendor)}",part="{qemu_opt(mem_part)}",speed={speed},serial={qemu_opt(serial17)},asset={qemu_opt(asset17)} '
-        '-smbios type=41,designation="Onboard LAN",kind=ethernet,instance=1,pcidev=net0'
+        '-smbios type=41,designation="Onboard LAN",kind=ethernet,instance=1,pcidev=net0 '
+        # Advertise S3/S4 sleep states. q35 disables them by default, so GetPwrCapabilities()
+        # reports no S1-S4 support (a VM tell vmaware flags). A real desktop advertises S3/S4.
+        '-global ICH9-LPC.disable_s3=0 -global ICH9-LPC.disable_s4=0'
     )
     summary = {
         "platform": platform, "kind": kind, "cpu_source": cpu_source,

@@ -88,6 +88,10 @@ Processor Information
                 self.assertRegex(args, r'-smbios type=4,[^\n]*manufacturer=')
                 self.assertIn('version="Exact Host CPU"', args)
                 self.assertIn("pmu=on", args)
+                self.assertIn("invtsc", args)  # invariant TSC (real CPUs have it)
+                # advertise S3/S4 so GetPwrCapabilities reports sleep states
+                self.assertIn("-global ICH9-LPC.disable_s3=0", args)
+                self.assertIn("-global ICH9-LPC.disable_s4=0", args)
 
     def test_smbios_identity_is_board_and_chassis_coherent(self):
         _, args, summary, _, _ = MODULE.gen(
@@ -121,9 +125,9 @@ Processor Information
         with mock.patch.object(sys, "argv", ["gen-profile.py", "--list"]), \
                 redirect_stdout(output):
             MODULE.main()
-        self.assertEqual(MODULE.__version__, "1.4.0")
+        self.assertEqual(MODULE.__version__, "1.5.0")
         self.assertEqual(output.getvalue().splitlines()[0],
-                         "gen-profile.py version 1.4.0")
+                         "gen-profile.py version 1.5.0")
 
     def test_smbios_commas_are_escaped_for_qemu_option_parser(self):
         _, args, _, _, _ = MODULE.gen(
