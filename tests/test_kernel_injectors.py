@@ -116,6 +116,10 @@ class InjectorTest(unittest.TestCase):
         self.assertIn("realpc_cloak_marker", cpuid)
         self.assertIn("entry->function == 0x4F4C5043", cpuid)
         self.assertIn("realpc_set_cloaked(vcpu->kvm);", cpuid)
+        # The marker is REMOVED from the cpuid array (not zeroed): zeroing left a stray
+        # function=0 duplicate that corrupted CPUID emulation and bootlooped the UEFI loader.
+        self.assertIn("vcpu->arch.cpuid_nent--;", cpuid)
+        self.assertNotIn("memset(entry, 0, sizeof(*entry));", cpuid)
         self.assertIn("if (realpc_is_cloaked(vcpu->kvm)) {", cpuid)
         self.assertIn("best->ecx &= ~BIT(31);", cpuid)
         self.assertIn("entry->function == KVM_CPUID_SIGNATURE", cpuid)
