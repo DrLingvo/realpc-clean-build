@@ -40,7 +40,8 @@ CFG_ALLOW_FOREIGN_PKG=1                   # 1: replace a foreign custom pve-qemu
                                           #    0: refuse unless the exact package can be backed up
 CFG_HOST_SENSORS=1                        # configvm: 1 = expose host thermal/RAPL sensors; 0 = off
 CFG_PMU=1                                 # configvm: 1 = expose the vPMU; 0 = off
-CFG_CLOAK=1                               # configvm: 1 = mark this VM for the patched kvm.ko
+CFG_CLOAK=0                               # configvm: 1 = mark this VM for the patched kvm.ko (cloak); 0 = off.
+                                          # Default 0: cloak=on currently bootloops Windows, so it is opt-in.
                                           #   (per-VM anti-detect); 0 = leave it a normal guest
 
 CFG_AML=(ssdt.aml)                        # WSMT comes from the patched OVMF firmware, not injected
@@ -54,7 +55,7 @@ CFG_SOURCE_ASSET="SOURCE-COMMIT"
 
 set -uo pipefail
 
-SCRIPT_VERSION="1.10.0"  # shown at startup; bump on every change to this script
+SCRIPT_VERSION="1.11.0"  # shown at startup; bump on every change to this script
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SELF_NAME%.*}"

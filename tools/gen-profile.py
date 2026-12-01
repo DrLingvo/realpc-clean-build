@@ -34,7 +34,7 @@ import uuid
 import importlib.util
 from pathlib import Path
 
-__version__ = "1.3.0"  # bump on every change to this script
+__version__ = "1.4.0"  # bump on every change to this script
 
 CHIPSET_SPEC = importlib.util.spec_from_file_location(
     "chipset_map", str(Path(__file__).with_name("chipset_map.py")))
@@ -406,7 +406,7 @@ def detect_host_caches():
 
 
 def gen(platform, kind, host_sensors, pmu=True, tsc_pin=False, host_vendor="unknown",
-        cpu_source="host", host_cpu_model=None, cpu_model=None, chipset_map=None, cloak=True):
+        cpu_source="host", host_cpu_model=None, cpu_model=None, chipset_map=None, cloak=False):
     p = PLATFORMS[platform]
     if host_vendor != "unknown" and host_vendor != platform_vendor(platform):
         raise ValueError(f"platform {platform} does not match {host_vendor} host CPU")
@@ -543,8 +543,9 @@ def main():
     ap.add_argument("--vmid", help="stable VM identifier recorded in profile.conf")
     ap.add_argument("--out", default=".")
     ap.add_argument("--host-sensors", type=int, choices=[0, 1], default=1)
-    ap.add_argument("--cloak", type=int, choices=[0, 1], default=1,
-                    help="emit the realpc-cloak marker so the patched kvm.ko cloaks only this VM")
+    ap.add_argument("--cloak", type=int, choices=[0, 1], default=0,
+                    help="emit the realpc-cloak marker so the patched kvm.ko cloaks only this VM "
+                         "(default 0: cloak=on currently bootloops Windows, so it is opt-in)")
     ap.add_argument("--host-vendor", choices=["auto", "intel", "amd", "unknown"], default="auto",
                     help="real host CPU vendor; auto reads /proc/cpuinfo and prevents a "
                          "profile for the other vendor")
