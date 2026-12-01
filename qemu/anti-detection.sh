@@ -124,6 +124,10 @@ S 's/for (i = 0; i < nb_eeprom/eeprom_buf[0]=0x92;\neeprom_buf[1]=0x10;\neeprom_
 # PCI-to-PCI bridge class, so the IDs are cosmetic to it but drop the al-khaser VEN_1B36 tell.
 S 's/k->vendor_id = PCI_VENDOR_ID_REDHAT;/k->vendor_id = 0x8086;/' hw/pci-bridge/gen_pcie_root_port.c
 S 's/k->device_id = PCI_DEVICE_ID_REDHAT_PCIE_RP;/k->device_id = 0x1901;/' hw/pci-bridge/gen_pcie_root_port.c
+# The q35 machine also instantiates pci-bridge (DEV_0001) devices, which keep VEN_1B36 present.
+# Rebrand that model's identity to a real Intel PCI-to-PCI bridge for the same reason.
+S 's/k->vendor_id = PCI_VENDOR_ID_REDHAT;/k->vendor_id = 0x8086;/' hw/pci-bridge/pci_bridge_dev.c
+S 's/k->device_id = PCI_DEVICE_ID_REDHAT_BRIDGE;/k->device_id = 0x244e;/' hw/pci-bridge/pci_bridge_dev.c
 S 's/build_append_int_noprefix(tbl, 0 \/\* Unspecified \*\/, 1);/build_append_int_noprefix(tbl, 1 \/\* Desktop \*\/, 1);/' hw/acpi/aml-build.c # Desktop power profile; zero is a QEMU indicator.
 S 's/rev = 3/rev = 4/g' hw/i386/acpi-build.c # Most VMs use an older-style FADT of length 244  bytes (revision  3), cutting off before the Sleep Control/Status registers and Hypervisor ID
 S 's/fadt.rev = 1/fadt.rev = 4/g' hw/i386/acpi-build.c # Most VMs use an older-style FADT of length 244  bytes (revision  3), cutting off before the Sleep Control/Status registers and Hypervisor ID

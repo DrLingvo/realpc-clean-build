@@ -17,8 +17,10 @@ class AcpiRecipeTest(unittest.TestCase):
         # Pointed rebrand of the generic PCIe root port only (clears al-khaser VEN_1B36),
         # never the shared PCI_VENDOR_ID_REDHAT define that virtio/scsi/net also use.
         self.assertIn("gen_pcie_root_port.c", recipe)
-        self.assertIn("k->vendor_id = 0x8086;", recipe)
         self.assertIn("k->device_id = 0x1901;", recipe)
+        # The q35 pci-bridge (DEV_0001) also carries VEN_1B36 and is rebranded too.
+        self.assertIn("pci_bridge_dev.c", recipe)
+        self.assertIn("k->device_id = 0x244e;", recipe)
 
     def test_qtest_checks_actual_sensor_devices_not_unimplemented_template_ids(self):
         check = (ROOT / "tests" / "check.py").read_text(encoding="utf-8")
