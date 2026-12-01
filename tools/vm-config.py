@@ -237,6 +237,15 @@ def render(text, profile, sizes, acpi_dir, fragment_args="", allow_inexact=False
     if summary["host_vendor"] == "intel":
         args += " -device host-sensors"
     args += " " + " ".join(disk_args)
+    # Present the host's true SMT topology. Proxmox's own -smp (built from cores/sockets) uses
+    # threads=1, so the guest sees sockets*cores logical CPUs and the CPU brand string's expected
+    # thread count (e.g. i7-10700T => 16) no longer matches hardware_concurrency (vmaware
+    # INTEL_THREAD_MISMATCH). Append an -smp carrying the real threads-per-core: QEMU takes the
+    # last -smp on the command line and Proxmox appends args: verbatim at the very end, so this
+    # overrides the native one. SMBIOS type 4 then auto-reports the matching core/thread counts.
+    total_cpus = topology["sockets"] * topology["cores"] * topology["threads"]
+    args += (f" -smp {total_cpus},sockets={topology['sockets']},"
+             f"cores={topology['cores']},threads={topology['threads']}")
     # Only our SSDT is injected. WSMT is provided (once) by the patched OVMF firmware; injecting a
     # second copy via -acpitable produced a duplicate WSMT signature that fingerprinting flags.
     args = f"-acpitable file={acpi_dir}/ssdt.aml " + args
