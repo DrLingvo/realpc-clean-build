@@ -243,9 +243,12 @@ def render(text, profile, sizes, acpi_dir, fragment_args="", allow_inexact=False
     # INTEL_THREAD_MISMATCH). Append an -smp carrying the real threads-per-core: QEMU takes the
     # last -smp on the command line and Proxmox appends args: verbatim at the very end, so this
     # overrides the native one. SMBIOS type 4 then auto-reports the matching core/thread counts.
+    # maxcpus must equal the topology product: QEMU merges repeated -smp options field by
+    # field, so Proxmox's own maxcpus (= sockets*cores, threads=1) would otherwise stay and
+    # conflict with the product once threads>1 ("Invalid CPU topology ... != maxcpus").
     total_cpus = topology["sockets"] * topology["cores"] * topology["threads"]
     args += (f" -smp {total_cpus},sockets={topology['sockets']},"
-             f"cores={topology['cores']},threads={topology['threads']}")
+             f"cores={topology['cores']},threads={topology['threads']},maxcpus={total_cpus}")
     # Only our SSDT is injected. WSMT is provided (once) by the patched OVMF firmware; injecting a
     # second copy via -acpitable produced a duplicate WSMT signature that fingerprinting flags.
     args = f"-acpitable file={acpi_dir}/ssdt.aml " + args

@@ -81,7 +81,7 @@ args: snapshot-must-not-change
         # so the guest's logical CPU count and SMBIOS type 4 match the real host CPU.
         total = topology["sockets"] * topology["cores"] * topology["threads"]
         self.assertIn(f"-smp {total},sockets={topology['sockets']},"
-                      f"cores={topology['cores']},threads={topology['threads']}", result)
+                      f"cores={topology['cores']},threads={topology['threads']},maxcpus={total}", result)
         self.assertIn("host-cache-info=on", result)
         self.assertIn("vmware-cpuid-freq=false", result)
         self.assertIn("smbios1: uuid=" + generated["summary"]["uuid"], result)
