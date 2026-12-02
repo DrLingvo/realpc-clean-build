@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 
-__version__ = "1.2.0"  # bump on every change to this script
+__version__ = "1.2.1"  # bump on every change to this script
 
 # ============================== CONFIG ==============================
 CONFIG = {
@@ -143,6 +143,14 @@ def build_identity_ops(src_path):
     return ops
 
 
+def _vfv_help():
+    try:
+        r = subprocess.run([CONFIG["VIRT_FW_VARS"], "--help"], capture_output=True, text=True)
+        return (r.stdout or "") + (r.stderr or "")
+    except Exception:
+        return ""
+
+
 def build_import_ops(args, tmpdir):
     ops = []
     guid = CONFIG["OWNER_GUID"]
@@ -159,17 +167,25 @@ def build_import_ops(args, tmpdir):
         # hash. A pem/der cert file is passed straight to --add-dbx-cert.
         if not os.path.exists(args.dbx):
             sys.exit(f"ERROR: file not found: {args.dbx}")
+        help_txt = _vfv_help()
+        if "--add-dbx-cert" not in help_txt and "--add-dbx-hash" not in help_txt:
+            sys.exit("ERROR: this virt-fw-vars has no --add-dbx-cert/--add-dbx-hash (dbx). "
+                     "Upgrade it: pip install --break-system-packages -U virt-firmware  "
+                     "(or drop --dbx; vmaware wants dbx present, so upgrading is preferred).")
+        der = None
         if args.dbx.lower().endswith(".esl"):
             der = extract_x509_from_esl(args.dbx)
-            if der is not None:
+        else:
+            der = args.dbx  # a pem/der cert path
+        if der is not None and "--add-dbx-cert" in help_txt:
+            if args.dbx.lower().endswith(".esl"):
                 out = os.path.join(tmpdir, os.path.basename(args.dbx) + ".dbx.der")
                 open(out, "wb").write(der)
-                ops += ["--add-dbx-cert", guid, out]
-            else:
-                log(f"note: {args.dbx} has no X509 (hashes only?); adding a placeholder dbx hash for presence")
-                ops += ["--add-dbx-hash", guid, CONFIG["DBX_PLACEHOLDER_HASH"]]
+                der = out
+            ops += ["--add-dbx-cert", guid, der]
         else:
-            ops += ["--add-dbx-cert", guid, args.dbx]
+            log(f"note: enrolling a placeholder dbx hash for presence ({args.dbx} has no usable X509 or cert mode unavailable)")
+            ops += ["--add-dbx-hash", guid, CONFIG["DBX_PLACEHOLDER_HASH"]]
     if not ops:
         sys.exit("ERROR: import mode needs at least one of --pk/--kek/--db/--dbx")
     return ops
