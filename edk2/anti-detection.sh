@@ -99,5 +99,14 @@ S 's/EFI_SIZE_TO_PAGES (Smbios30EntryPointStructure->TableMaximumSize)/EFI_SIZE_
 S 's#  ASSERT (EntryPointStructure->TableAddress != 0);#  ASSERT (EntryPointStructure->TableAddress != 0);\n  ZeroMem ((VOID *)(UINTN)EntryPointStructure->TableAddress, EFI_PAGES_TO_SIZE (mPreAllocatedPages));#' "$SMB"
 S 's#  ASSERT (Smbios30EntryPointStructure->TableAddress != 0);#  ASSERT (Smbios30EntryPointStructure->TableAddress != 0);\n  ZeroMem ((VOID *)(UINTN)Smbios30EntryPointStructure->TableAddress, EFI_PAGES_TO_SIZE (mPre64BitAllocatedPages));#' "$SMB"
 
+# ---- NVRAM hypervisor-signature (vmaware VM::NVRAM "hypervisor interception" -> NVRAM check) ----
+# StoreQemuBootOrder() in QemuBootOrderLib writes the firmware-resolved boot order into runtime
+# UEFI variables named "VMMBootOrder%04x" (BOOTSERVICE|RUNTIME, non-NV -- visible to the guest at
+# runtime, not persisted to the varstore). vmaware's nvram() enumerates all UEFI variables and
+# flags any whose NAME starts with "VMM" as a hypervisor signature -- so VMMBootOrder0000.. trip it.
+# Nothing inside edk2 reads these back by name, and Proxmox (no libvirt) does not consume them, so
+# renaming the variable to a non-"VMM" prefix is safe and purely cosmetic. Rename to the OVMF brand.
+S 's/L"VMMBootOrder%04x"/L"'${brand}'BootOrder%04x"/' OvmfPkg/Library/QemuBootOrderLib/QemuBootOrderLib.c
+
 [ "$FAILED" -eq 0 ] || { echo "edk2 anti-detection: some edits did not apply" >&2; exit 1; }
 echo "edk2 anti-detection: all edits applied"
