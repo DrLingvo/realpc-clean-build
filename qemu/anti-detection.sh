@@ -36,8 +36,11 @@ S 's/QEMU VVFAT", 10/'${brand}' VVFAT", 10/g' block/vvfat.c
 S 's/QEMU Microsoft Mouse/'${brand}' Microsoft Mouse/g' chardev/msmouse.c
 S 's/QEMU Wacom Pen Tablet/'${brand}' Wacom Pen Tablet/g' chardev/wctablet.c
 S 's/QEMU vhost-user-gpu/'${brand}' vhost-user-gpu/g' contrib/vhost-user-gpu/vhost-user-gpu.c
-S 's/desc->oem_id/ACPI_BUILD_APPNAME6/g' hw/acpi/aml-build.c
-S 's/desc->oem_table_id/ACPI_BUILD_APPNAME8/g' hw/acpi/aml-build.c
+# ACPI OEM ID / OEM Table ID stay on QEMU's native path: every x86 table takes them from
+# x86ms->oem_id / x86ms->oem_table_id, which default to APPNAME6/APPNAME8 (the house skin set
+# below) and are overridden PER-VM via -machine x-oem-id=/x-oem-table-id= that gen-profile emits
+# from the VM's skin. We must NOT redirect desc->oem_id to the APPNAME macro: that would ignore
+# the per-VM machine property and bake one OEM for every guest.
 # OEM coherence: creator (ASL compiler) id -> real iASL "INTL", matching the injected SSDT.
 # The OEM Table ID usage keeps APPNAME8 (set to the AMI value in aml-build.h below); only the
 # Creator ID usage (g_array_append_vals, 4 bytes) is retargeted here.
@@ -113,8 +116,8 @@ S 's/"QEMU/"'${brand}'/g' hw/usb/u2f-emulated.c
 S 's/"QEMU/"'${brand}'/g' hw/usb/u2f-passthru.c
 S 's/"QEMU/"'${brand}'/g' hw/usb/u2f.c
 # OEM coherence: APPNAME6 = OEM ID (6 bytes), APPNAME8 = OEM Table ID (8 bytes). Set both to
-# one AMI identity so every QEMU-built table (DSDT/FADT/MADT/HPET/MCFG) matches the AMI SMBIOS
-# BIOS vendor and the injected SSDT (which already uses ALASKA / "A M I   " / INTL).
+# the real Dell host identity so every QEMU-built table (DSDT/FADT/MADT/HPET/MCFG) matches the
+# Dell SMBIOS BIOS vendor and the injected SSDT (DELL / "CBX3    " / INTL).
 S 's/"BOCHS "/"'"${ACPI_OEM_ID}"'"/g' include/hw/acpi/aml-build.h
 S 's/"BXPC    "/"'"${ACPI_OEM_TABLE_ID}"'"/g' include/hw/acpi/aml-build.h
 S 's/"QEMU/"'${brand}'/g' migration/rdma.c
@@ -163,8 +166,8 @@ sed -i '/^build_waet(/,/^}/d' hw/i386/acpi-build.c
 ! grep -q 'build_waet' hw/i386/acpi-build.c || { echo "ERROR: WAET code remains" >&2; FAILED=1; }
 # QEMU already builds one HPET device and one HPET table. Correct its OEM data
 # and valid periodic tick minimum; do not inject another HPET from an AML file.
-sed -i '/^build_hpet(/,/^}/ s/\.oem_id = oem_id, \.oem_table_id = oem_table_id };/                        .oem_id = "ALASKA", .oem_table_id = "A M I " };/' hw/i386/acpi-build.c
-grep -A4 '^build_hpet(' hw/i386/acpi-build.c | grep -q '.oem_id = "ALASKA", .oem_table_id = "A M I "' || { echo "ERROR: HPET OEM edit failed" >&2; FAILED=1; }
+# HPET OEM is not overridden here: build_hpet already receives x86ms->oem_id / oem_table_id, so
+# it follows the native per-VM OEM path (house default + -machine x-oem-id) like every other table.
 S 's/build_append_int_noprefix(table_data, 0, 2);/build_append_int_noprefix(table_data, 0x80, 2);/g' hw/i386/acpi-build.c
 S 's/rev = 1/rev = 3/g' hw/i386/acpi-build.c # 全部升级最低为3
 S 's/dev = aml_device("PCI0");/aml_append(sb_scope, aml_name_decl("OSYS", aml_int(0x03E8)));\n\tAml *osi = aml_if(aml_equal(aml_call1("_OSI", aml_string("Windows 2012")), aml_int(1)));\n\taml_append(osi, aml_store(aml_int(0x07DC), aml_name("OSYS")));\n\taml_append(sb_scope, osi);\n\tosi = aml_if(aml_equal(aml_call1("_OSI",aml_string("Windows 2013")), aml_int(1)));\n\taml_append(osi, aml_store(aml_int(0x07DD), aml_name("OSYS")));\n\taml_append(sb_scope, osi);\n\tdev = aml_device("PCI0");/g' hw/i386/acpi-build.c # windows 2012 2013 _TZ_ _PTS dsdt

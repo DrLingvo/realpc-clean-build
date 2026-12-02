@@ -20,7 +20,7 @@
  *   - \_SB (HSEN + PNP stub devices) kept verbatim.
  *   - OEM Revision bumped 1 -> 2 to mark the table change.
  */
-DefinitionBlock ("", "SSDT", 2, "ALASKA", "A M I   ", 0x00000002)
+DefinitionBlock ("", "SSDT", 2, "DELL  ", "CBX3    ", 0x00000002)
 {
     Scope (\_SB)
     {
