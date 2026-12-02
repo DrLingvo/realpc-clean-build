@@ -510,9 +510,11 @@ def gen(platform, kind, host_sensors, pmu=True, tsc_pin=False, host_vendor="unkn
         # Advertise S3/S4 sleep states. q35 disables them by default, so GetPwrCapabilities()
         # reports no S1-S4 support (a VM tell vmaware flags). A real desktop advertises S3/S4.
         '-global ICH9-LPC.disable_s3=0 -global ICH9-LPC.disable_s4=0 '
-        # Fixed-topology desktop: no ACPI PCI/CPU hotplug (QEMU hotplug AML is a VM tell),
-        # and disable the VMware backdoor I/O port 0x5658 that detectors probe.
-        '-global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off '
+        # Fixed-topology desktop: disable CPU-hotplug SMI (a fully populated VM has no hotplug)
+        # and the VMware backdoor I/O port 0x5658 that detectors probe. NOTE: ACPI PCI hotplug
+        # is deliberately LEFT ON. Proxmox q35 attaches the NIC to a hotplug-capable
+        # pcie-root-port, so acpi-pci-hotplug-with-bridge-support=off makes the guest lose the
+        # NIC entirely -- do not re-add it here.
         '-global ICH9-LPC.x-smi-cpu-hotplug=off '
         '-global ICH9-LPC.x-smi-cpu-hotunplug=off '
         '-machine vmport=off'
