@@ -26,6 +26,7 @@ def main():
             assert len(data) >= 36 and struct.unpack_from("<I", data, 4)[0] == len(data)
             assert sum(data) & 0xFF == 0, f"bad checksum: {name}"
             assert data[28:32] == b"INTL", f"compiler mismatch: {name}"
+            assert data[10:16] == b"ALASKA", f"OEM ID must be the coherent AMI vendor (ALASKA): {name}"
         data = (out / "ssdt.aml").read_bytes()
         assert data[10:16] == b"ALASKA" and data[16:24] == b"A M I   "
         disassembly = run(["iasl", "-d", str(out / "ssdt.aml")]).stdout

@@ -18,7 +18,7 @@
  *     Compiler ID      "INTL"
  *     Compiler Version 0x20210930 (539035952)
  */
-DefinitionBlock ("", "SSDT", 2, "INTEL", "Ther_Rvp", 0x00000001)
+DefinitionBlock ("", "SSDT", 2, "ALASKA", "Ther_Rvp", 0x00000001)
 {
     External (_SB_.PCI0, DeviceObj)
 

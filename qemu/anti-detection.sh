@@ -7,8 +7,14 @@
 #  - edits that were silent no-ops on QEMU 11 re-targeted to the new code locations
 # Run from the top of the QEMU source tree. Config comes from ../config.env.
 set -euo pipefail
+
+# Script version (bump on every change); printed at startup.
+ANTI_DETECTION_VERSION="1.1.0"
+echo "anti-detection.sh version ${ANTI_DETECTION_VERSION}"
+
 : "${brand:?}" "${IDE_FW_REV:?}" "${SCSI_FW_REV:?}" "${POH:?}" "${PCC:?}" \
-  "${SAS_ADDR:?}" "${USB_HUB_SERIAL:?}" "${USB_NET_MAC:?}" "${SMBIOS_T1_VERSION:?}"
+  "${SAS_ADDR:?}" "${USB_HUB_SERIAL:?}" "${USB_NET_MAC:?}" "${SMBIOS_T1_VERSION:?}" \
+  "${ACPI_OEM_ID:?}" "${ACPI_OEM_TABLE_ID:?}" "${ACPI_CREATOR_ID:?}"
 POH_LO=$(printf '0x%02x' $((POH & 0xff)));  POH_HI=$(printf '0x%02x' $((POH >> 8 & 0xff)))
 PCC_LO=$(printf '0x%02x' $((PCC & 0xff)));  PCC_HI=$(printf '0x%02x' $((PCC >> 8 & 0xff)))
 
@@ -32,7 +38,10 @@ S 's/QEMU Wacom Pen Tablet/'${brand}' Wacom Pen Tablet/g' chardev/wctablet.c
 S 's/QEMU vhost-user-gpu/'${brand}' vhost-user-gpu/g' contrib/vhost-user-gpu/vhost-user-gpu.c
 S 's/desc->oem_id/ACPI_BUILD_APPNAME6/g' hw/acpi/aml-build.c
 S 's/desc->oem_table_id/ACPI_BUILD_APPNAME8/g' hw/acpi/aml-build.c
-S 's/array, ACPI_BUILD_APPNAME8/array, "PTL "/g' hw/acpi/aml-build.c
+# OEM coherence: creator (ASL compiler) id -> real iASL "INTL", matching the injected SSDT.
+# The OEM Table ID usage keeps APPNAME8 (set to the AMI value in aml-build.h below); only the
+# Creator ID usage (g_array_append_vals, 4 bytes) is retargeted here.
+S 's/g_array_append_vals(array, ACPI_BUILD_APPNAME8, 4)/g_array_append_vals(array, "'"${ACPI_CREATOR_ID}"'", 4)/' hw/acpi/aml-build.c
 S 's/"QEMU/"Intel/g' hw/acpi/aml-build.c
 
 # vmgenid: do not emit the VMGENID SSDT (VM-generation-ID device is a VM indicator)
@@ -103,8 +112,11 @@ S 's/"QEMU/"'${brand}'/g' hw/usb/dev-wacom.c
 S 's/"QEMU/"'${brand}'/g' hw/usb/u2f-emulated.c
 S 's/"QEMU/"'${brand}'/g' hw/usb/u2f-passthru.c
 S 's/"QEMU/"'${brand}'/g' hw/usb/u2f.c
-S 's/"BOCHS/"INTEL/g' include/hw/acpi/aml-build.h
-S 's/"BXPC/"PC8086/g' include/hw/acpi/aml-build.h
+# OEM coherence: APPNAME6 = OEM ID (6 bytes), APPNAME8 = OEM Table ID (8 bytes). Set both to
+# one AMI identity so every QEMU-built table (DSDT/FADT/MADT/HPET/MCFG) matches the AMI SMBIOS
+# BIOS vendor and the injected SSDT (which already uses ALASKA / "A M I   " / INTL).
+S 's/"BOCHS "/"'"${ACPI_OEM_ID}"'"/g' include/hw/acpi/aml-build.h
+S 's/"BXPC    "/"'"${ACPI_OEM_TABLE_ID}"'"/g' include/hw/acpi/aml-build.h
 S 's/"QEMU/"'${brand}'/g' migration/rdma.c
 S 's/"QEMU/"'${brand}'/g' pc-bios/s390-ccw/virtio-scsi.h
 S 's/KVMKVMKVM\\0\\0\\0/\\1\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0/g' target/i386/kvm/kvm.c
@@ -210,6 +222,31 @@ S 's/uint8_t suspend\[6\] = {128, 0, 0, 129, 128, 128};/uint8_t suspend[6] = {12
 S 's/aml_string("CPU Hotplug resources")/aml_string("Processor resources")/' hw/acpi/cpu.c
 S 's/aml_device("PHPR")/aml_device("PHP0")/' hw/acpi/pcihp.c
 S 's/aml_string("PCI Hotplug resources")/aml_string("PCI bus resources")/' hw/acpi/pcihp.c
+
+# ============================================================================
+# firmware() (vmaware): defeat the APIC Interrupt Source Override QEMU signature.
+# vmaware ORs a bit for each of IRQ 5,9,10,11 whose MADT override is bus 0,
+# gsi==src, active-high, level; mask == 0x0F => flagged as QEMU. QEMU emits all
+# four as active-high level (0xd). Make the PCI ISA-link INTIs (5,10,11) active-low
+# (which is also what real PCI uses) and keep the SCI (IRQ9) active-high so it still
+# matches its DSDT SCI link (LNKS) and the FADT SCI. The MADT and the DSDT PCI-link
+# interrupt resources must agree, so both are changed together.
+# ----------------------------------------------------------------------------
+# MADT (hw/i386/acpi-common.c): pci_irq_mask override loop. Keep IRQ9 at 0x000d
+# (active-high level), all other PCI-link IRQs -> 0x000f (active-low level).
+S 's/0xd \/\* Flags: Active high, Level Triggered \*\//(i == 9 ? 0x000d : 0x000f) \/\* anti-detection: PCI ISA-link INTIs active-low; SCI (IRQ9) kept active-high \*\//' hw/i386/acpi-common.c
+# DSDT (hw/i386/acpi-build.c): make the PCI link _PRS (build_link_dev, irqs {5,10,11})
+# and its _CRS template (build_iqcr_method / PRR0) active-low to match the MADT.
+# Leave build_gsi_link_dev (GSI 16-23, native PCIe) and the SCI link (LNKS, irqs=9)
+# active-high -- vmaware does not key on those and they carry the real interrupts.
+low_before=$(grep -c AML_ACTIVE_LOW hw/i386/acpi-build.c || true)
+sed -i '/uint32_t irqs\[\] = {5, 10, 11};/,/ARRAY_SIZE(irqs)/ s/AML_ACTIVE_HIGH/AML_ACTIVE_LOW/' hw/i386/acpi-build.c
+sed -i '/irqs = 0;/,/AML_SHARED, &irqs, 1/ s/AML_ACTIVE_HIGH/AML_ACTIVE_LOW/' hw/i386/acpi-build.c
+low_after=$(grep -c AML_ACTIVE_LOW hw/i386/acpi-build.c || true)
+[ "$((low_after - low_before))" -eq 2 ] || { echo "ERROR: DSDT active-low edits applied $((low_after - low_before)) time(s), expected 2" >&2; FAILED=1; }
+# Guard: the SCI link (irqs=9) and the native PCIe GSI links (irqs=gsi) must stay active-high.
+grep -A3 'irqs = 9;' hw/i386/acpi-build.c | grep -q AML_ACTIVE_HIGH || { echo "ERROR: SCI (LNKS) polarity must stay active-high" >&2; FAILED=1; }
+grep -A3 'irqs = gsi;' hw/i386/acpi-build.c | grep -q AML_ACTIVE_HIGH || { echo "ERROR: GSI link (16-23) polarity must stay active-high" >&2; FAILED=1; }
 
 if [ "$FAILED" -ne 0 ]; then echo "anti-detection.sh: some edits did not apply, refusing to continue" >&2; exit 1; fi
 echo "anti-detection.sh: all edits applied"
