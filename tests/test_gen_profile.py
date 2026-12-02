@@ -125,9 +125,9 @@ Processor Information
         with mock.patch.object(sys, "argv", ["gen-profile.py", "--list"]), \
                 redirect_stdout(output):
             MODULE.main()
-        self.assertEqual(MODULE.__version__, "1.6.0")
+        self.assertEqual(MODULE.__version__, "1.6.1")
         self.assertEqual(output.getvalue().splitlines()[0],
-                         "gen-profile.py version 1.6.0")
+                         "gen-profile.py version 1.6.1")
 
     def test_smbios_commas_are_escaped_for_qemu_option_parser(self):
         _, args, _, _, _ = MODULE.gen(
@@ -137,6 +137,15 @@ Processor Information
         self.assertIn('manufacturer="Micro-Star International Co.,, Ltd."', args)
         self.assertIn('version="Intel Host CPU,, Unlocked"', args)
         self.assertEqual(MODULE.qemu_opt("a,b"), "a,,b")
+
+    def test_acpi_pci_hotplug_is_left_on(self):
+        # Proxmox q35 attaches the NIC to a hotplug-capable pcie-root-port;
+        # acpi-pci-hotplug-with-bridge-support=off makes the guest lose the NIC.
+        # Must never be emitted (regression guard for the e1000e drop).
+        _, args, _, _, _ = MODULE.gen(
+            "intel_desktop_lga1200", "neutral", 0, host_vendor="intel",
+            host_cpu_model="Intel Host CPU")
+        self.assertNotIn("acpi-pci-hotplug-with-bridge-support=off", args)
 
     def test_real_mode_never_accepts_an_arbitrary_sku(self):
         with self.assertRaises(ValueError):
