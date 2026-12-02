@@ -142,7 +142,10 @@ for ss, body in type41:
 
 # ---------------------------------------------------------------- QEMU binary strings
 blob = open(qemu_bin, "rb").read()
-for bad in (b"QEMU HARDDISK", b"QEMU DVD-ROM", b"QEMU Virtual CPU", b"KVMKVMKVM\0",
+# KVMKVMKVM is intentionally NOT checked here any more: the KVM paravirt signature is no
+# longer stripped from the binary host-wide (that broke PV for normal Linux/macOS VMs). It is
+# hidden per-VM at runtime via -cpu kvm=off, so the binary legitimately still contains it.
+for bad in (b"QEMU HARDDISK", b"QEMU DVD-ROM", b"QEMU Virtual CPU",
             b"QEMU USB Tablet", b"aiiaicodo", b"114514", b"BOCHS ", b"BXPC"):
     check(bad not in blob, f"qemu-system-x86_64 contains no {bad!r}")
 # host-sensors is compiled in when the qemu build ran with HOST_SENSORS=1 (CI does this)

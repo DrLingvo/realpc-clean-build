@@ -43,6 +43,9 @@ CFG_PMU=1                                 # configvm: 1 = expose the vPMU; 0 = o
 CFG_CLOAK=0                               # configvm: 1 = mark this VM for the patched kvm.ko (cloak); 0 = off.
                                           # Default 0: cloak=on currently bootloops Windows, so it is opt-in.
                                           #   (per-VM anti-detect); 0 = leave it a normal guest
+CFG_CPU_PM=0                              # configvm: 1 = -overcommit cpu-pm=on (native MWAIT/HLT + APERF/MPERF).
+                                          # Default 0: ONLY enable after pinning the VM's vCPUs 1:1
+                                          #   (qm set <id> --affinity ...); unpinned it can idle other VMs' cores.
 
 CFG_AML=(ssdt.aml)                        # WSMT comes from the patched OVMF firmware, not injected
 CFG_KERNEL_ASSET="realpc-kernel-tools.tar.gz"
@@ -55,7 +58,7 @@ CFG_SOURCE_ASSET="SOURCE-COMMIT"
 
 set -uo pipefail
 
-SCRIPT_VERSION="1.11.0"  # shown at startup; bump on every change to this script
+SCRIPT_VERSION="1.12.0"  # shown at startup; bump on every change to this script
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SELF_NAME%.*}"
@@ -64,7 +67,7 @@ REPO="$CFG_REPO"; MODE="$CFG_MODE"; RELEASE="$CFG_RELEASE"; WORKDIR="$CFG_WORKDI
 DOWNLOAD="$CFG_DOWNLOAD"; LOG="$CFG_LOG"; LOGFILE="$CFG_LOGFILE"; VMID="$CFG_VMID"
 YES="$CFG_YES"; CPU_MODEL=""; HOST_SOCKET=""; KSRC="$CFG_KSRC"; KVM_BUILD="$CFG_KVM_BUILD"
 SKIP_DISK_SIZE="$CFG_SKIP_DISK_SIZE"; ALLOW_FOREIGN_PKG="$CFG_ALLOW_FOREIGN_PKG"
-HOST_SENSORS="$CFG_HOST_SENSORS"; PMU_ON="$CFG_PMU"; CLOAK="$CFG_CLOAK"
+HOST_SENSORS="$CFG_HOST_SENSORS"; PMU_ON="$CFG_PMU"; CLOAK="$CFG_CLOAK"; CPU_PM="$CFG_CPU_PM"
 
 usage(){
   cat <<'EOF'
@@ -122,6 +125,7 @@ while [[ $# -gt 0 ]]; do
     --ksrc) KSRC="${2:?missing value for --ksrc}"; KVM_BUILD=1; shift 2 ;;
     --yes|-y) YES=1; shift ;;
     --skip-disk-size) SKIP_DISK_SIZE=1; shift ;;
+    --cpu-pm) CPU_PM=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -956,7 +960,7 @@ generate_host_profile(){
   [[ -n "$HOST_SOCKET" ]] && socket_opts=(--socket "$HOST_SOCKET")
   python3 "$tools_dir/gen-profile.py" --cpu-source host --host-vendor "$(cpu_vendor)" \
     --vmid "$id" --seed "$id" --out "$profile_dir" \
-    --host-sensors "$HOST_SENSORS" --pmu "$PMU_ON" --cloak "$CLOAK" "${socket_opts[@]}" >/dev/null
+    --host-sensors "$HOST_SENSORS" --pmu "$PMU_ON" --cloak "$CLOAK" --cpu-pm "$CPU_PM" "${socket_opts[@]}" >/dev/null
 }
 
 # CONFIGVM: a separate explicit operation; update never calls this function.

@@ -87,8 +87,14 @@ def lint(text, profile, require_files=True):
             "type 1 UUID differs from profile")
 
     cpu = next((args[i + 1] for i, token in enumerate(args[:-1]) if token == "-cpu"), "")
-    for option in ("host", "host-cache-info=on", "hypervisor=off", "vmware-cpuid-freq=false", "pmu=on"):
-        require(errors, option in cpu.split(","), f"CPU option {option} is missing")
+    cpu_opts = cpu.split(",")
+    for option in ("host", "host-cache-info=on", "hypervisor=off", "vmware-cpuid-freq=false",
+                   "pmu=on", "kvm=off", "kvm-pv-enforce-cpuid=on"):
+        require(errors, option in cpu_opts, f"CPU option {option} is missing")
+    # hypervisor=off clears the hypervisor-present bit, but without kvm=off the KVM paravirt
+    # leaf 0x40000000 is still advertised - a self-inconsistency that detectors flag.
+    require(errors, "hypervisor=off" not in cpu_opts or "kvm=off" in cpu_opts,
+            "hypervisor=off requires kvm=off (otherwise the KVM CPUID leaf is still present)")
     for marker in BAD_ARGS:
         require(errors, marker not in args_line.lower(), f"forbidden virtual device marker: {marker}")
 

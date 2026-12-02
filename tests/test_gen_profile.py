@@ -125,9 +125,9 @@ Processor Information
         with mock.patch.object(sys, "argv", ["gen-profile.py", "--list"]), \
                 redirect_stdout(output):
             MODULE.main()
-        self.assertEqual(MODULE.__version__, "1.5.0")
+        self.assertEqual(MODULE.__version__, "1.6.0")
         self.assertEqual(output.getvalue().splitlines()[0],
-                         "gen-profile.py version 1.5.0")
+                         "gen-profile.py version 1.6.0")
 
     def test_smbios_commas_are_escaped_for_qemu_option_parser(self):
         _, args, _, _, _ = MODULE.gen(

@@ -34,7 +34,7 @@ import uuid
 import importlib.util
 from pathlib import Path
 
-__version__ = "1.5.0"  # bump on every change to this script
+__version__ = "1.6.0"  # bump on every change to this script
 
 CHIPSET_SPEC = importlib.util.spec_from_file_location(
     "chipset_map", str(Path(__file__).with_name("chipset_map.py")))
@@ -406,7 +406,8 @@ def detect_host_caches():
 
 
 def gen(platform, kind, host_sensors, pmu=True, tsc_pin=False, host_vendor="unknown",
-        cpu_source="host", host_cpu_model=None, cpu_model=None, chipset_map=None, cloak=False):
+        cpu_source="host", host_cpu_model=None, cpu_model=None, chipset_map=None, cloak=False,
+        cpu_pm=False):
     p = PLATFORMS[platform]
     if host_vendor != "unknown" and host_vendor != platform_vendor(platform):
         raise ValueError(f"platform {platform} does not match {host_vendor} host CPU")
@@ -477,6 +478,11 @@ def gen(platform, kind, host_sensors, pmu=True, tsc_pin=False, host_vendor="unkn
     # CPU reports; it also keeps the guest TSC stable, reducing the jitter that timing-based
     # hypervisor checks look for. Real hardware has it, so expose it unconditionally.
     cpu_opts = ["host", "host-cache-info=on", "hypervisor=off",
+                # kvm=off hides the KVM paravirt CPUID leaf (0x40000000) for THIS VM only,
+                # replacing the old host-wide source edit. kvm-pv-enforce-cpuid=on makes the
+                # guest fault (#GP) on any KVM PV MSR/hypercall not advertised in CPUID, so
+                # stock KVM enforces it without a custom kernel module.
+                "kvm=off", "kvm-pv-enforce-cpuid=on",
                 "vmware-cpuid-freq=false", "enforce=false", "host-phys-bits=true",
                 "invtsc"]
     if pmu:
@@ -503,8 +509,20 @@ def gen(platform, kind, host_sensors, pmu=True, tsc_pin=False, host_vendor="unkn
         '-smbios type=41,designation="Onboard LAN",kind=ethernet,instance=1,pcidev=net0 '
         # Advertise S3/S4 sleep states. q35 disables them by default, so GetPwrCapabilities()
         # reports no S1-S4 support (a VM tell vmaware flags). A real desktop advertises S3/S4.
-        '-global ICH9-LPC.disable_s3=0 -global ICH9-LPC.disable_s4=0'
+        '-global ICH9-LPC.disable_s3=0 -global ICH9-LPC.disable_s4=0 '
+        # Fixed-topology desktop: no ACPI PCI/CPU hotplug (QEMU hotplug AML is a VM tell),
+        # and disable the VMware backdoor I/O port 0x5658 that detectors probe.
+        '-global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off '
+        '-global ICH9-LPC.x-smi-cpu-hotplug=off '
+        '-global ICH9-LPC.x-smi-cpu-hotunplug=off '
+        '-machine vmport=off'
     )
+    # cpu-pm=on passes native MWAIT/HLT/PAUSE and per-core APERF/MPERF to the guest, but it is
+    # only correct when every vCPU is pinned 1:1 to a physical core. It stays inert (cpu_pm
+    # defaults off) until the operator pins the vCPUs; enabling it unpinned can idle host
+    # cores other VMs are using.
+    if cpu_pm:
+        args += " -overcommit cpu-pm=on"
     summary = {
         "platform": platform, "kind": kind, "cpu_source": cpu_source,
         "cpu": cpu, "host_vendor": host_vendor,
@@ -550,6 +568,9 @@ def main():
     ap.add_argument("--vmid", help="stable VM identifier recorded in profile.conf")
     ap.add_argument("--out", default=".")
     ap.add_argument("--host-sensors", type=int, choices=[0, 1], default=1)
+    ap.add_argument("--cpu-pm", type=int, choices=[0, 1], default=0,
+                    help="add -overcommit cpu-pm=on (native MWAIT/HLT + per-core APERF/MPERF); "
+                         "default 0 - only enable after pinning the VM's vCPUs 1:1")
     ap.add_argument("--cloak", type=int, choices=[0, 1], default=0,
                     help="emit the realpc-cloak marker so the patched kvm.ko cloaks only this VM "
                          "(default 0: cloak=on currently bootloops Windows, so it is opt-in)")
@@ -605,7 +626,7 @@ def main():
         platform, a.kind, a.host_sensors, pmu=bool(a.pmu), tsc_pin=bool(a.tsc_pin),
         host_vendor=host_vendor, cpu_source=a.cpu_source,
         host_cpu_model=host_cpu_model, cpu_model=a.cpu_model, chipset_map=chipset_map,
-        cloak=bool(a.cloak))
+        cloak=bool(a.cloak), cpu_pm=bool(a.cpu_pm))
 
     import os
     os.makedirs(a.out, exist_ok=True)
