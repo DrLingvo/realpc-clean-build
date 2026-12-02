@@ -165,5 +165,51 @@ S 's/pstrcpy(s->version, sizeof(s->version), QEMU_HW_VERSION);/pstrcpy(s->versio
 S 's/pstrcpy((char \*) \&r->buf\[32\], 4, QEMU_HW_VERSION);/pstrcpy((char *) \&r->buf[32], 4, "'${SCSI_FW_REV}'");/' hw/scsi/scsi-bus.c
 S 's/s->version = g_strdup(QEMU_HW_VERSION);/s->version = g_strdup("'${SCSI_FW_REV}'");/' hw/scsi/scsi-disk.c
 
+# ============================================================================
+# #3 firmware(): defeat the 11 QEMU DSDT structural signatures vmaware flags.
+# firmware()/al-khaser/pafish are any-hit, so every one of the 11 must clear.
+# Verified against QEMU 11.1 source. Names referenced elsewhere are renamed via
+# the generator so definitions and references stay in sync; _UID label strings
+# and the HPET sanity constant are cosmetic. The DSDT re-scan in the guest
+# (realpc-dsdt-scan.ps1) is the final confirmation after the build.
+# ----------------------------------------------------------------------------
+# DRAC + PNP0C01 (virtual DRAM controller): rename the (unreferenced) device.
+S 's/aml_device("DRAC")/aml_device("RMEM")/' hw/i386/acpi-build.c
+# PNP0A06 + _UID "SMI...": relabel the SMI-port reservation so the _UID byte sig breaks.
+S 's/aml_string("SMI resources")/aml_string("APM resources")/' hw/i386/acpi-build.c
+# GPE0/PHPR + PNP0A06 combo: rename the (unreferenced) GPE0 reservation device + label.
+S 's/aml_device("GPE0")/aml_device("GPR0")/' hw/i386/acpi-build.c
+S 's/aml_string("GPE0 resources")/aml_string("GPR0 resources")/' hw/i386/acpi-build.c
+# PRTP + PRTA (q35 routing-table symmetry): rename both packages (decl + _PRT return).
+S 's/"PRTP"/"PRT0"/g' hw/i386/acpi-build.c
+S 's/"PRTA"/"PRT1"/g' hw/i386/acpi-build.c
+# PIRQ LNKE..LNKH / GSIE..GSIH (q35 fingerprint): rename the whole link set via the
+# generator -- the routing-table prefix and device names change together, so every
+# _PRT reference stays consistent. i440fx links (PRQ0-3 / GSI uids differ) are untouched.
+S 's/build_q35_routing_table("LNK")/build_q35_routing_table("PNL")/' hw/i386/acpi-build.c
+S 's/build_q35_routing_table("GSI")/build_q35_routing_table("PGS")/' hw/i386/acpi-build.c
+S 's/build_link_dev("LNK\([A-H]\)", \([0-9]\), aml_name("PRQ\1"))/build_link_dev("PNL\1", \2, aml_name("PRQ\1"))/g' hw/i386/acpi-build.c
+S 's/build_gsi_link_dev("GSI\([A-H]\)", \(0x1[0-9a-fA-F]\), \(0x1[0-9a-fA-F]\))/build_gsi_link_dev("PGS\1", \2, \3)/g' hw/i386/acpi-build.c
+# IQST / IQCR / PRR0 / PRRI (PCI link-device method set): rename (defs + all calls).
+S 's/"IQST"/"LQST"/g' hw/i386/acpi-build.c
+S 's/"IQCR"/"LQCR"/g' hw/i386/acpi-build.c
+S 's/"PRR0"/"LRR0"/g' hw/i386/acpi-build.c
+S 's/"PRRI"/"LRRI"/g' hw/i386/acpi-build.c
+# _HID ACPI0006 (explicit GPE block device): drop it; the FADT GPE0_BLK already covers GPE.
+S '/aml_name_decl("_HID", aml_string("ACPI0006"))/d' hw/i386/acpi-build.c
+# HPET _STA period sanity constant (matched byte pattern): nudge 100000000 -> 99999999.
+# HPET stays present and OEM-branded; only the flagged byte sequence changes.
+S 's/aml_int(100000000)/aml_int(99999999)/' hw/i386/acpi-build.c
+# zeroed _S5 (SLP_TYP {0,0}): use SLP_TYP 7 (real desktop Intel value). The ICH9 PM
+# model (core.c) and the system-states fw_cfg accept 7 so ACPI power-off still works.
+S 's@aml_int(0)); /\* PM1a_CNT.SLP_TYP \*/@aml_int(7)); /* PM1a_CNT.SLP_TYP */@' hw/i386/acpi-build.c
+S 's@aml_int(0)); /\* PM1b_CNT.SLP_TYP not impl. \*/@aml_int(7)); /* PM1b_CNT.SLP_TYP not impl. */@' hw/i386/acpi-build.c
+S 's@        case 0: /\* soft power off \*/@        case 7: /* anti-detection: realistic desktop S5 SLP_TYP */\n        case 0: /* soft power off */@' hw/acpi/core.c
+S 's/uint8_t suspend\[6\] = {128, 0, 0, 129, 128, 128};/uint8_t suspend[6] = {128, 0, 0, 129, 128, 135};/' hw/acpi/core.c
+# "CPU Hotplug resources" / "PCI Hotplug resources" _UID strings + PHPR device name.
+S 's/aml_string("CPU Hotplug resources")/aml_string("Processor resources")/' hw/acpi/cpu.c
+S 's/aml_device("PHPR")/aml_device("PHP0")/' hw/acpi/pcihp.c
+S 's/aml_string("PCI Hotplug resources")/aml_string("PCI bus resources")/' hw/acpi/pcihp.c
+
 if [ "$FAILED" -ne 0 ]; then echo "anti-detection.sh: some edits did not apply, refusing to continue" >&2; exit 1; fi
 echo "anti-detection.sh: all edits applied"
