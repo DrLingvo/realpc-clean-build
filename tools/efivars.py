@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 
-__version__ = "1.1.0"  # bump on every change to this script
+__version__ = "1.2.0"  # bump on every change to this script
 
 # ============================== CONFIG ==============================
 CONFIG = {
@@ -44,6 +44,11 @@ CONFIG = {
     "DISABLE_SECURE_BOOT": False,
     # Owner GUID stamped on certs enrolled by --import (any valid GUID; not a tell on its own).
     "OWNER_GUID": "a0baa8a3-041d-48a8-bc87-c36d121b5e3d",
+    # Placeholder SHA256 for dbx presence when the supplied dbx has no X509 (vmaware only needs
+    # dbx to exist; its contents are not inspected). sha256("realpc-dbx-placeholder").
+    "DBX_PLACEHOLDER_HASH": "ce87d7031103264e805ee5766cbd9c80a7110adc19a4328809d7a380e8f57f53",
+    # Directory for efidisk backups (a block-device backup must not land in /dev). Default: cwd.
+    "BACKUP_DIR": None,
     # External tools.
     "VIRT_FW_VARS": "virt-fw-vars",
     "QEMU_IMG": "qemu-img",
@@ -94,6 +99,8 @@ def extract_x509_from_esl(path):
     SignatureSize u32 | [SignatureHeader] | signatures[]; each signature = owner GUID(16) +
     SignatureData. For EFI_CERT_X509 the SignatureData is a raw DER certificate.
     """
+    if not os.path.exists(path):
+        sys.exit(f"ERROR: file not found: {path}")
     blob = open(path, "rb").read()
     off = 0
     while off + 28 <= len(blob):
@@ -105,13 +112,17 @@ def extract_x509_from_esl(path):
             data_off = off + 28 + hdr_size + 16  # skip list header, sig header, owner GUID
             return blob[data_off:data_off + (sig_size - 16)]
         off += list_size
-    raise SystemExit(f"ERROR: no X509 certificate found in {path}")
+    return None  # no X509 in this siglist (e.g. a dbx of SHA256 hashes)
 
 
 def cert_arg(path, tmpdir):
     """Return a path virt-fw-vars accepts as an x509 cert. .esl inputs are extracted to DER."""
+    if not os.path.exists(path):
+        sys.exit(f"ERROR: file not found: {path}")
     if path.lower().endswith(".esl"):
         der = extract_x509_from_esl(path)
+        if der is None:
+            sys.exit(f"ERROR: no X509 certificate found in {path}")
         out = os.path.join(tmpdir, os.path.basename(path) + ".der")
         open(out, "wb").write(der)
         return out
@@ -142,7 +153,23 @@ def build_import_ops(args, tmpdir):
     for cert in args.db or []:
         ops += ["--add-db", guid, cert_arg(cert, tmpdir)]
     if args.dbx:
-        ops += ["--set-dbx", args.dbx]
+        # dbx must be PRESENT (vmaware flags its absence). --set-dbx expects a *signed* dbx
+        # update (auth header + timestamp); a plain .esl is not that. Add the esl's X509 via
+        # --add-dbx-cert, or if it carries only hashes, guarantee presence with a placeholder
+        # hash. A pem/der cert file is passed straight to --add-dbx-cert.
+        if not os.path.exists(args.dbx):
+            sys.exit(f"ERROR: file not found: {args.dbx}")
+        if args.dbx.lower().endswith(".esl"):
+            der = extract_x509_from_esl(args.dbx)
+            if der is not None:
+                out = os.path.join(tmpdir, os.path.basename(args.dbx) + ".dbx.der")
+                open(out, "wb").write(der)
+                ops += ["--add-dbx-cert", guid, out]
+            else:
+                log(f"note: {args.dbx} has no X509 (hashes only?); adding a placeholder dbx hash for presence")
+                ops += ["--add-dbx-hash", guid, CONFIG["DBX_PLACEHOLDER_HASH"]]
+        else:
+            ops += ["--add-dbx-cert", guid, args.dbx]
     if not ops:
         sys.exit("ERROR: import mode needs at least one of --pk/--kek/--db/--dbx")
     return ops
@@ -227,8 +254,13 @@ def _raw_view(efidisk, tmpdir, dry):
 def _apply_to_efidisk(efidisk, ops, dry, no_backup, tmpdir):
     need(CONFIG["QEMU_IMG"])
     if not dry and not no_backup:
-        shutil.copy2(efidisk, efidisk + ".bak")
-        log(f"backup: {efidisk}.bak")
+        # Back up into a real directory (a block-device path like /dev/pve/... must not get a
+        # .bak sibling in /dev). Convert the current varstore to a raw file next to cwd.
+        bdir = CONFIG["BACKUP_DIR"] or os.getcwd()
+        bak = os.path.join(bdir, os.path.basename(efidisk) + ".bak")
+        subprocess.run([CONFIG["QEMU_IMG"], "convert", "-O", "raw", efidisk, bak], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        log(f"backup: {bak}  (restore: qemu-img convert -O raw '{bak}' '{efidisk}')")
     fmt = "raw" if dry else _qemu_img_format(efidisk)
     if fmt == "raw":
         apply_to_raw(efidisk, ops, dry)
