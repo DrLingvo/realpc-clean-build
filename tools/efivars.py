@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 
-__version__ = "1.2.1"  # bump on every change to this script
+__version__ = "1.3.0"  # bump on every change to this script
 
 # ============================== CONFIG ==============================
 CONFIG = {
@@ -49,6 +49,8 @@ CONFIG = {
     "DBX_PLACEHOLDER_HASH": "ce87d7031103264e805ee5766cbd9c80a7110adc19a4328809d7a380e8f57f53",
     # Directory for efidisk backups (a block-device backup must not land in /dev). Default: cwd.
     "BACKUP_DIR": None,
+    # Common name used by --mode generate's self-signed PK (any value; not a tell vmaware checks).
+    "GENERATE_CN": "RealPC Platform",
     # External tools.
     "VIRT_FW_VARS": "virt-fw-vars",
     "QEMU_IMG": "qemu-img",
@@ -198,9 +200,11 @@ def apply_to_raw(raw_path, ops, dry):
 def main():
     p = argparse.ArgumentParser(description="Clean up / enroll UEFI Secure Boot keys in an OVMF VARS store.")
     p.add_argument("--version", action="version", version=f"efivars.py version {__version__}")
-    p.add_argument("--mode", choices=["identity", "import"], default="identity",
-                   help="identity (remove hypervisor NVRAM vars, keep SB keys present) or "
-                        "import (identity + enroll vendor PK/KEK/db/dbx)")
+    p.add_argument("--mode", choices=["identity", "import", "generate"], default="identity",
+                   help="identity (remove hypervisor NVRAM vars, keep SB keys present); "
+                        "import (identity + enroll vendor PK/KEK/db/dbx from certs/esl); "
+                        "generate (identity + --enroll-generate a full self-signed PK/KEK/db + dbx; "
+                        "works on older virt-fw-vars, needs no key files)")
     tgt = p.add_mutually_exclusive_group(required=True)
     tgt.add_argument("--template", help="raw OVMF_VARS .fd template to operate on")
     tgt.add_argument("--efidisk", help="VM efidisk image (qcow2 or raw); stop the VM first")
@@ -213,6 +217,7 @@ def main():
     p.add_argument("--kek", nargs="+", help="KEK cert(s) (pem/der/esl)")
     p.add_argument("--db", nargs="+", help="db cert(s) (pem/der/esl)")
     p.add_argument("--dbx", help="dbx as an .esl (EFI signature list)")
+    p.add_argument("--cn", help="common name for --mode generate (default from CONFIG)")
     p.add_argument("--no-backup", action="store_true", help="do not keep a .bak of --efidisk")
     p.add_argument("--dry-run", action="store_true", help="print the commands; change nothing")
     args = p.parse_args()
@@ -236,6 +241,10 @@ def main():
         ops = build_identity_ops(probe)
         if args.mode == "import":
             ops += build_import_ops(args, tmpdir)
+        elif args.mode == "generate":
+            # --enroll-generate builds a complete self-signed PK + MS KEK/db + dummy dbx in one
+            # step; available in older virt-fw-vars, so this needs no key files and no upgrade.
+            ops += ["--enroll-generate", args.cn or CONFIG["GENERATE_CN"]]
 
         if args.template:
             out = args.output or args.template
