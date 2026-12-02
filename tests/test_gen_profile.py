@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import shlex
 import importlib.util
 import io
 import json
@@ -146,6 +147,43 @@ Processor Information
             "intel_desktop_lga1200", "neutral", 0, host_vendor="intel",
             host_cpu_model="Intel Host CPU")
         self.assertNotIn("acpi-pci-hotplug-with-bridge-support=off", args)
+
+    def test_skin_applies_donor_identity_and_per_vm_oem(self):
+        skin = {
+            "host": "dell-optiplex-5080",
+            "cpu": {"model_name": "Intel(R) Core(TM) i7-10700T CPU @ 2.00GHz"},
+            "smbios": {
+                "bios": {"vendor": "Dell Inc.", "version": "1.19.1",
+                         "date": "05/10/2023", "release": "1.19"},
+                "system": {"manufacturer": "Dell Inc.", "product": "OptiPlex 5080",
+                           "family": "OptiPlex", "sku": "09A6"},
+                "baseboard": {"manufacturer": "Dell Inc.", "product": "0D9JG3"},
+                "chassis": {"manufacturer": "Dell Inc.", "type": 3},
+            },
+            "acpi_oem": {"id": "DELL  ", "table_id": "CBX3    ", "creator": "INTL"},
+            "pci_subsystem": {"vendor": "0x1028", "device": "0x09a6"},
+        }
+        env, args, summary, _, _ = MODULE.gen(
+            "intel_desktop_lga1200", "neutral", 1, host_vendor="intel",
+            host_cpu_model="Intel(R) Core(TM) i7-10700T CPU @ 2.00GHz", skin=skin)
+        # Donor identity on system/baseboard/chassis, kept distinct.
+        self.assertIn('type=1,manufacturer="Dell Inc.",product="OptiPlex 5080"', args)
+        self.assertIn('sku="09A6"', args)
+        self.assertIn('family="OptiPlex"', args)
+        self.assertIn('type=2,manufacturer="Dell Inc.",product="0D9JG3"', args)
+        self.assertIn('type=0,vendor="Dell Inc.",version="1.19.1"', args)
+        # Per-VM ACPI OEM as exact space-padded bytes, single-quoted so spaces survive.
+        self.assertIn("-machine 'vmport=off,x-oem-id=DELL  ,x-oem-table-id=CBX3    '", args)
+        machine_val = shlex.split(args)[shlex.split(args).index("-machine") + 1]
+        opts = dict(o.split("=", 1) for o in machine_val.split(",") if "=" in o)
+        self.assertEqual(opts["x-oem-id"], "DELL  ")
+        self.assertEqual(opts["x-oem-table-id"], "CBX3    ")
+        # Strong-real: SMBIOS type 4 stays the real host CPU, never the skin's claim.
+        self.assertIn('version="Intel(R) Core(TM) i7-10700T CPU @ 2.00GHz"', args)
+        self.assertEqual(summary["cpu"], "Intel(R) Core(TM) i7-10700T CPU @ 2.00GHz")
+        # Skin subsystem recorded for a STRONG_SUBSYS_IDS rebuild.
+        self.assertEqual(env["SUBSYS_VENDOR_HEX"], "0x1028")
+        self.assertEqual(env["SUBSYS_DEVICE_HEX"], "0x09a6")
 
     def test_real_mode_never_accepts_an_arbitrary_sku(self):
         with self.assertRaises(ValueError):

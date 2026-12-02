@@ -41,8 +41,11 @@ CFG_ALLOW_FOREIGN_PKG=1                   # 1: replace a foreign custom pve-qemu
 CFG_HOST_SENSORS=1                        # configvm: 1 = expose host thermal/RAPL sensors; 0 = off
 CFG_PMU=1                                 # configvm: 1 = expose the vPMU; 0 = off
 CFG_CLOAK=0                               # configvm: 1 = mark this VM for the patched kvm.ko (cloak); 0 = off.
-                                          # Default 0: cloak=on currently bootloops Windows, so it is opt-in.
-                                          #   (per-VM anti-detect); 0 = leave it a normal guest
+                                          # Default 0: opt-in per-VM anti-detect. The --cloak flag sets 1.
+                                          #   Needs the kvm.ko installed (strong mode); 0 = normal guest.
+CFG_SKIN=""                               # configvm: apply a hardware skin. A skins/ name (e.g.
+                                          # dell-optiplex-5080) resolved in the VM tools, or a path to a
+                                          # realpc-skin-collect.py JSON. Empty = random/platform profile.
 CFG_CPU_PM=0                              # configvm: 1 = -overcommit cpu-pm=on (native MWAIT/HLT + APERF/MPERF).
                                           # Default 0: ONLY enable after pinning the VM's vCPUs 1:1
                                           #   (qm set <id> --affinity ...); unpinned it can idle other VMs' cores.
@@ -67,7 +70,7 @@ REPO="$CFG_REPO"; MODE="$CFG_MODE"; RELEASE="$CFG_RELEASE"; WORKDIR="$CFG_WORKDI
 DOWNLOAD="$CFG_DOWNLOAD"; LOG="$CFG_LOG"; LOGFILE="$CFG_LOGFILE"; VMID="$CFG_VMID"
 YES="$CFG_YES"; CPU_MODEL=""; HOST_SOCKET=""; KSRC="$CFG_KSRC"; KVM_BUILD="$CFG_KVM_BUILD"
 SKIP_DISK_SIZE="$CFG_SKIP_DISK_SIZE"; ALLOW_FOREIGN_PKG="$CFG_ALLOW_FOREIGN_PKG"
-HOST_SENSORS="$CFG_HOST_SENSORS"; PMU_ON="$CFG_PMU"; CLOAK="$CFG_CLOAK"; CPU_PM="$CFG_CPU_PM"
+HOST_SENSORS="$CFG_HOST_SENSORS"; PMU_ON="$CFG_PMU"; CLOAK="$CFG_CLOAK"; CPU_PM="$CFG_CPU_PM"; SKIN="$CFG_SKIN"
 
 usage(){
   cat <<'EOF'
@@ -84,6 +87,10 @@ Options:
   --vmid N          VM ID for configvm
   --socket NAME     Physical host socket override for configvm (for OEM DMI strings)
   --cpu-model NAME  Override the CPU model written by configvm
+  --cloak           configvm: mark this VM for the patched kvm.ko (per-VM anti-detect; needs
+                    strong mode). Closes KVM/hypervisor interception on this VM only.
+  --skin NAME|PATH  configvm: apply a hardware skin. A skins/ name (e.g. dell-optiplex-5080)
+                    or a path to a realpc-skin-collect.py JSON. Sets SMBIOS + ACPI OEM per VM.
   --skip-disk-size  configvm: skip exact real-SSD disk sizing (TESTING; capacity stays a
                     round VM-tell). Lets configvm finish on block storage (LVM-thin).
   --kvm-prebuilt    Use the release kvm.ko for the exact running kernel (default)
@@ -120,6 +127,8 @@ while [[ $# -gt 0 ]]; do
     --vmid) VMID="${2:?missing value for --vmid}"; shift 2 ;;
     --socket) HOST_SOCKET="${2:?missing value for --socket}"; shift 2 ;;
     --cpu-model) CPU_MODEL="${2:?missing value for --cpu-model}"; shift 2 ;;
+    --cloak) CLOAK=1; shift ;;
+    --skin) SKIN="${2:?missing value for --skin}"; shift 2 ;;
     --kvm-prebuilt) KVM_BUILD=0; shift ;;
     --kvm-build) KVM_BUILD=1; shift ;;
     --ksrc) KSRC="${2:?missing value for --ksrc}"; KVM_BUILD=1; shift 2 ;;
@@ -958,9 +967,22 @@ generate_host_profile(){
   local tools_dir=$1 profile_dir=$2 id=$3
   local socket_opts=()
   [[ -n "$HOST_SOCKET" ]] && socket_opts=(--socket "$HOST_SOCKET")
+  local skin_opts=()
+  if [[ -n "$SKIN" ]]; then
+    local skin_path="$SKIN"
+    # Resolve a bare skins/ name (e.g. dell-optiplex-5080) against the shipped VM tools; else
+    # treat $SKIN as a path to a realpc-skin-collect.py JSON.
+    if [[ ! -f "$skin_path" ]]; then
+      if [[ -f "$tools_dir/skins/$SKIN.json" ]]; then skin_path="$tools_dir/skins/$SKIN.json"
+      elif [[ -f "$tools_dir/skins/$SKIN" ]]; then skin_path="$tools_dir/skins/$SKIN"
+      else die "Skin not found: '$SKIN' (no such file, and no skins/$SKIN.json in the VM tools)"; fi
+    fi
+    skin_opts=(--skin "$skin_path")
+  fi
   python3 "$tools_dir/gen-profile.py" --cpu-source host --host-vendor "$(cpu_vendor)" \
     --vmid "$id" --seed "$id" --out "$profile_dir" \
-    --host-sensors "$HOST_SENSORS" --pmu "$PMU_ON" --cloak "$CLOAK" --cpu-pm "$CPU_PM" "${socket_opts[@]}" >/dev/null
+    --host-sensors "$HOST_SENSORS" --pmu "$PMU_ON" --cloak "$CLOAK" --cpu-pm "$CPU_PM" \
+    "${socket_opts[@]}" "${skin_opts[@]}" >/dev/null
 }
 
 # CONFIGVM: a separate explicit operation; update never calls this function.
@@ -1004,9 +1026,15 @@ except Exception:
 PY
 )
   fi
-  if [[ ! -f "$profile_dir/profile.json" || "$have_ver" != "$want_ver" ]]; then
-    [[ -f "$profile_dir/profile.json" ]] && \
+  # Explicit identity overrides (--skin, --cloak, --socket, --cpu-model) must take effect even
+  # when the saved profile's tools_version matches, otherwise a stale profile.args is reused and
+  # the requested skin/cloak is silently dropped.
+  local force_regen=0
+  [[ -n "$SKIN" || "$CLOAK" == 1 || -n "$HOST_SOCKET" || -n "$CPU_MODEL" ]] && force_regen=1
+  if [[ "$force_regen" == 1 || ! -f "$profile_dir/profile.json" || "$have_ver" != "$want_ver" ]]; then
+    [[ -f "$profile_dir/profile.json" && "$force_regen" != 1 ]] && \
       info "VM profile built by gen-profile ${have_ver:-<unknown>}; tools are ${want_ver:-<unknown>} — regenerating."
+    [[ "$force_regen" == 1 ]] && info "Regenerating VM profile for the requested identity options."
     rm -f "$profile_dir"/profile.json "$profile_dir"/profile.env \
           "$profile_dir"/profile.args "$profile_dir"/profile.conf
     generate_host_profile "$tools_dir" "$profile_dir" "$VMID" \

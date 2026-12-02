@@ -1,0 +1,22 @@
+{
+  "schema": "realpc-skin/1",
+  "host": "dell-optiplex-5080",
+  "collected": "2026-12-02",
+  "note": "Real Dell OptiPlex 5080 host (i7-10700T, LGA1200). Dogfood skin: donor == this host, so SMBIOS type 4 (host CPU) stays coherent.",
+  "cpu": {
+    "vendor": "GenuineIntel",
+    "model_name": "Intel(R) Core(TM) i7-10700T CPU @ 2.00GHz",
+    "family": 6,
+    "model": 165,
+    "stepping": 5,
+    "version": "Intel(R) Core(TM) i7-10700T CPU @ 2.00GHz"
+  },
+  "smbios": {
+    "bios": { "vendor": "Dell Inc.", "version": "1.19.1", "date": "05/10/2023", "release": "1.19" },
+    "system": { "manufacturer": "Dell Inc.", "product": "OptiPlex 5080", "family": "OptiPlex", "sku": "09A6" },
+    "baseboard": { "manufacturer": "Dell Inc.", "product": "0D9JG3", "version": "A01" },
+    "chassis": { "manufacturer": "Dell Inc.", "type": 3 }
+  },
+  "acpi_oem": { "id": "DELL  ", "table_id": "CBX3    ", "creator": "INTL" },
+  "pci_subsystem": { "vendor": "0x1028", "device": "0x09a6" }
+}
