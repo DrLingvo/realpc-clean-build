@@ -47,8 +47,12 @@ CFG_SKIN=""                               # configvm: apply a hardware skin. A s
                                           # dell-optiplex-5080) resolved in the VM tools, or a path to a
                                           # realpc-skin-collect.py JSON. Empty = random/platform profile.
 CFG_CPU_PM=0                              # configvm: 1 = -overcommit cpu-pm=on (native MWAIT/HLT + APERF/MPERF).
-                                          # Default 0: ONLY enable after pinning the VM's vCPUs 1:1
-                                          #   (qm set <id> --affinity ...); unpinned it can idle other VMs' cores.
+                                          # Default 0: enabled automatically when --affinity pins the VM
+                                          #   (cpu-pm needs 1:1 pinning; unpinned it can idle other VMs' cores).
+CFG_AFFINITY=""                           # configvm: host CPU list to pin the VM to, e.g. "0-7,8-15" (one
+                                          #   socket). Sets Proxmox 'affinity' and turns cpu-pm=on on. Empty = no pin.
+CFG_HUGEPAGES=""                          # configvm: back VM memory with hugepages: 2 (2M), 1024 (1G) or any.
+                                          #   Host must have them reserved (vm.nr_hugepages) or the VM won't start.
 
 CFG_AML=(ssdt.aml)                        # WSMT comes from the patched OVMF firmware, not injected
 CFG_KERNEL_ASSET="realpc-kernel-tools.tar.gz"
@@ -71,6 +75,7 @@ DOWNLOAD="$CFG_DOWNLOAD"; LOG="$CFG_LOG"; LOGFILE="$CFG_LOGFILE"; VMID="$CFG_VMI
 YES="$CFG_YES"; CPU_MODEL=""; HOST_SOCKET=""; KSRC="$CFG_KSRC"; KVM_BUILD="$CFG_KVM_BUILD"
 SKIP_DISK_SIZE="$CFG_SKIP_DISK_SIZE"; ALLOW_FOREIGN_PKG="$CFG_ALLOW_FOREIGN_PKG"
 HOST_SENSORS="$CFG_HOST_SENSORS"; PMU_ON="$CFG_PMU"; CLOAK="$CFG_CLOAK"; CPU_PM="$CFG_CPU_PM"; SKIN="$CFG_SKIN"
+AFFINITY="$CFG_AFFINITY"; HUGEPAGES="$CFG_HUGEPAGES"
 
 usage(){
   cat <<'EOF'
@@ -91,6 +96,9 @@ Options:
                     strong mode). Closes KVM/hypervisor interception on this VM only.
   --skin NAME|PATH  configvm: apply a hardware skin. A skins/ name (e.g. dell-optiplex-5080)
                     or a path to a realpc-skin-collect.py JSON. Sets SMBIOS + ACPI OEM per VM.
+  --affinity LIST   configvm: pin the VM to host CPUs (e.g. "0-7,8-15", one socket) and enable
+                    cpu-pm=on (native MWAIT/HLT + APERF/MPERF). Without it cpu-pm stays off.
+  --hugepages V     configvm: back VM memory with hugepages (2 | 1024 | any); host must reserve them.
   --skip-disk-size  configvm: skip exact real-SSD disk sizing (TESTING; capacity stays a
                     round VM-tell). Lets configvm finish on block storage (LVM-thin).
   --kvm-prebuilt    Use the release kvm.ko for the exact running kernel (default)
@@ -135,6 +143,8 @@ while [[ $# -gt 0 ]]; do
     --yes|-y) YES=1; shift ;;
     --skip-disk-size) SKIP_DISK_SIZE=1; shift ;;
     --cpu-pm) CPU_PM=1; shift ;;
+    --affinity) AFFINITY="${2:?missing value for --affinity}"; shift 2 ;;
+    --hugepages) HUGEPAGES="${2:?missing value for --hugepages}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -989,6 +999,12 @@ generate_host_profile(){
 configvm(){ need_root
   [[ -n "$VMID" ]] || die "Specify --vmid N"
   local conf="$PVE_QEMU_DIR/${VMID}.conf"; [[ -f "$conf" ]] || die "Missing $conf (create the VM first)"
+  # cpu-pm (native MWAIT/HLT + APERF/MPERF) is only safe with 1:1 pinning, so couple it to
+  # --affinity: pinning the VM turns cpu-pm on; without a pin we leave it off.
+  if [[ -n "$AFFINITY" ]]; then CPU_PM=1
+  elif [[ "$CPU_PM" == 1 ]]; then
+    warn "cpu-pm requested without --affinity; leaving it off (cpu-pm needs 1:1 pinning)."; CPU_PM=0
+  fi
   local a
   for a in "${CFG_AML[@]}"; do [[ -f "$WORKDIR/$a" ]] || die "Missing $WORKDIR/$a; run normal/strong/update first"; done
   verify_assets "$WORKDIR" "$CFG_VM_TOOLS_ASSET" "${CFG_AML[@]}" || die "VM tools or ACPI files failed SHA-256 verification"
@@ -1030,7 +1046,7 @@ PY
   # when the saved profile's tools_version matches, otherwise a stale profile.args is reused and
   # the requested skin/cloak is silently dropped.
   local force_regen=0
-  [[ -n "$SKIN" || "$CLOAK" == 1 || -n "$HOST_SOCKET" || -n "$CPU_MODEL" ]] && force_regen=1
+  [[ -n "$SKIN" || "$CLOAK" == 1 || -n "$HOST_SOCKET" || -n "$CPU_MODEL" || "$CPU_PM" == 1 ]] && force_regen=1
   if [[ "$force_regen" == 1 || ! -f "$profile_dir/profile.json" || "$have_ver" != "$want_ver" ]]; then
     [[ -f "$profile_dir/profile.json" && "$force_regen" != 1 ]] && \
       info "VM profile built by gen-profile ${have_ver:-<unknown>}; tools are ${want_ver:-<unknown>} — regenerating."
@@ -1068,6 +1084,19 @@ PY
   chmod --reference="$conf" "$conf.realpc-tmp"; mv "$conf.realpc-tmp" "$conf" \
     || die "Could not activate the VM configuration; rollback will be used"
   ok "Applied host-truth profile, per-disk SATA identities and profile MAC to VM $VMID"
+  # Pin the VM to host CPUs (enables cpu-pm's native MWAIT/HLT + APERF/MPERF) and/or back it
+  # with hugepages. Set via the Proxmox API so the conf stays valid; rollback restores the
+  # pre-configvm conf (backed up above), which drops these keys again.
+  if [[ -n "$AFFINITY" ]]; then
+    qm set "$VMID" --affinity "$AFFINITY" >/dev/null \
+      && ok "Pinned VM $VMID to host CPUs $AFFINITY (cpu-pm on)" \
+      || warn "Could not set affinity $AFFINITY on VM $VMID"
+  fi
+  if [[ -n "$HUGEPAGES" ]]; then
+    qm set "$VMID" --hugepages "$HUGEPAGES" >/dev/null \
+      && ok "VM $VMID memory backed by ${HUGEPAGES} hugepages (host must have them reserved)" \
+      || warn "Could not set hugepages=$HUGEPAGES on VM $VMID"
+  fi
   st_set CONTRACT_VERSION 1
   st_set "CONF_SHA_$VMID" "$(sha256sum "$conf" | awk '{print $1}')"
   info "The gateway and bridge can still observe the generated MAC; this is expected network exposure."

@@ -255,5 +255,18 @@ low_after=$(grep -c AML_ACTIVE_LOW hw/i386/acpi-build.c || true)
 grep -A3 'irqs = 9;' hw/i386/acpi-build.c | grep -q AML_ACTIVE_HIGH || { echo "ERROR: SCI (LNKS) polarity must stay active-high" >&2; FAILED=1; }
 grep -A3 'irqs = gsi;' hw/i386/acpi-build.c | grep -q AML_ACTIVE_HIGH || { echo "ERROR: GSI link (16-23) polarity must stay active-high" >&2; FAILED=1; }
 
+# CPUID.15H (TSC/crystal ratio) and CPUID.16H (processor frequency): QEMU emits neither
+# (no case between 0x14 and 0x1C -> they fall through to 0), so a guest sees 0 for both while
+# its TSC runs at a real frequency -- an incoherence detectors flag. Add both leaves and pass
+# through the physical host's values under host-passthrough (-cpu host), so they match the real
+# CPU on any host (identity/coherence only; does not change VM-exit behaviour or VM::TIMER).
+f=target/i386/cpu.c
+if grep -q 'case 0x1C: /\* Last Branch Records Information Leaf \*/' "$f" && ! grep -q 'case 0x15:' "$f"; then
+    perl -0777 -pi -e 's/(    case 0x1C: \/\* Last Branch Records Information Leaf \*\/)/    case 0x15:\n    case 0x16:\n        *eax = *ebx = *ecx = *edx = 0;\n        if (accel_uses_host_cpuid()) {\n            host_cpuid(index, 0, eax, ebx, ecx, edx);\n        }\n        break;\n$1/' "$f"
+    grep -q 'case 0x15:' "$f" || { echo "ERROR: CPUID 0x15/0x16 insert failed" >&2; FAILED=1; }
+else
+    echo "ERROR: CPUID 0x15/0x16 anchor missing or already patched in $f" >&2; FAILED=1
+fi
+
 if [ "$FAILED" -ne 0 ]; then echo "anti-detection.sh: some edits did not apply, refusing to continue" >&2; exit 1; fi
 echo "anti-detection.sh: all edits applied"
