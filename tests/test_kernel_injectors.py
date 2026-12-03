@@ -43,6 +43,21 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
 		return 1;
 	}
 }
+
+static int kvm_vcpu_do_singlestep(struct kvm_vcpu *vcpu)
+{
+	struct kvm_run *kvm_run = vcpu->run;
+
+	if (vcpu->guest_debug & KVM_GUESTDBG_SINGLESTEP) {
+		kvm_run->debug.arch.dr6 = DR6_BS | DR6_ACTIVE_LOW;
+		kvm_run->debug.arch.pc = kvm_get_linear_rip(vcpu);
+		kvm_run->debug.arch.exception = DB_VECTOR;
+		kvm_run->exit_reason = KVM_EXIT_DEBUG;
+		return 0;
+	}
+	kvm_queue_exception_p(vcpu, DB_VECTOR, DR6_BS);
+	return 1;
+}
 '''
 
 CPUID_FIXTURE = r'''
@@ -131,6 +146,27 @@ class InjectorTest(unittest.TestCase):
         self.assertIn("entry->function == KVM_CPUID_FEATURES", cpuid)
         # The marker is detected before the gated hiding runs.
         self.assertLess(cpuid.index("realpc_cloak_marker"), cpuid.index("best->ecx &= ~BIT(31);"))
+
+    def test_antidetect_sets_dr6_b0_on_singlestep_for_cloaked_vm(self):
+        # T3: kvm_vcpu_do_singlestep must fold the matching guest code-breakpoint bits into the
+        # single-step #DB payload for a cloaked VM, so DR6 carries BS|Bn as on bare metal (closes
+        # the vmaware VM::TRAP tell: guest 0xffff4ff0 BS-only -> 0xffff4ff1 BS|B0).
+        proc, patched, _ = self.run_patch(ANTIDETECT, X86_FIXTURE)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("realpc_singlestep_bp", patched)
+        # The stock DR6_BS-only queue site is replaced, not duplicated.
+        self.assertNotIn("\tkvm_queue_exception_p(vcpu, DB_VECTOR, DR6_BS);", patched)
+        self.assertIn("kvm_queue_exception_p(vcpu, DB_VECTOR, realpc_db6);", patched)
+        # Breakpoint bits computed with the same helper/mask KVM uses for the guest dr7 path,
+        # gated on cloak and only for enabled, non-inhibited breakpoints.
+        self.assertIn("realpc_db6 |= kvm_vcpu_check_hw_bp(kvm_get_linear_rip(vcpu), 0,", patched)
+        self.assertIn("(vcpu->arch.dr7 & DR7_BP_EN_MASK) &&", patched)
+        self.assertIn("!kvm_is_code_breakpoint_inhibited(vcpu)", patched)
+        ss = patched.index("realpc_singlestep_bp")
+        self.assertIn("realpc_is_cloaked(vcpu->kvm)", patched[ss:ss + 800])
+        # The host-debugger single-step branch is left untouched.
+        self.assertIn("kvm_run->debug.arch.dr6 = DR6_BS | DR6_ACTIVE_LOW;", patched)
+        self.assertIn("kvm_run->exit_reason = KVM_EXIT_DEBUG;", patched)
 
     def test_antidetect_supports_legacy_msr_handler(self):
         legacy = X86_FIXTURE.replace(

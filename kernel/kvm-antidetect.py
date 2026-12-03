@@ -242,6 +242,44 @@ if "realpc_cloak_prototypes" not in src:
     proto_at = src.rfind("\n", 0, earliest) + 1
     src = src[:proto_at] + protos + src[proto_at:]
 
+# 7. realpc T3 (DR6.B0 on single-step). On bare-metal Intel, a TF single-step whose resulting RIP
+# also matches an ENABLED guest code breakpoint delivers ONE #DB with both DR6.BS (single-step
+# done) and the matching DR6.Bn (code breakpoint) set. Stock KVM's kvm_vcpu_do_singlestep queues
+# the #DB with DR6_BS only, so a guest that arms DR0 on the instruction right after an emulated
+# CPUID sees BS without B0 -- the vmaware VM::TRAP "hypervisor interception" tell (measured guest
+# DR6 0xffff4ff0 vs bare-metal 0xffff4ff1). For a CLOAKED guest only, recompute the code-breakpoint
+# bits at the current RIP -- exactly as kvm_vcpu_check_code_breakpoint already does for the guest's
+# own dr7 (same kvm_vcpu_check_hw_bp / DR7_BP_EN_MASK / kvm_is_code_breakpoint_inhibited helpers,
+# all in scope here) -- and OR them into the single-step payload. Non-cloaked guests keep the stock
+# DR6_BS-only behaviour. The anchor queues DR6_BS literally and is unique: the breakpoint-match
+# site in kvm_vcpu_check_code_breakpoint queues a computed `dr6`, not DR6_BS.
+if "realpc_singlestep_bp" not in src:
+    anchor = "\tkvm_queue_exception_p(vcpu, DB_VECTOR, DR6_BS);"
+    occurrences = src.count(anchor)
+    if occurrences != 1:
+        raise SystemExit(
+            "realpc T3: expected exactly one single-step DR6_BS queue site in "
+            "kvm_vcpu_do_singlestep, found %d" % occurrences)
+    replacement = (
+        "\t/* realpc anti-detection (realpc_singlestep_bp, T3): fold any enabled guest code\n"
+        "\t * breakpoint at the resulting RIP into the single-step DR6 so BS and Bn arrive together,\n"
+        "\t * matching bare-metal #DB accounting. Cloaked guests only; mirrors the guest-dr7 path of\n"
+        "\t * kvm_vcpu_check_code_breakpoint. */\n"
+        "\t{\n"
+        "\t\tunsigned long realpc_db6 = DR6_BS;\n"
+        "\n"
+        "\t\tif (realpc_is_cloaked(vcpu->kvm) &&\n"
+        "\t\t    (vcpu->arch.dr7 & DR7_BP_EN_MASK) &&\n"
+        "\t\t    !kvm_is_code_breakpoint_inhibited(vcpu))\n"
+        "\t\t\trealpc_db6 |= kvm_vcpu_check_hw_bp(kvm_get_linear_rip(vcpu), 0,\n"
+        "\t\t\t\t\t\t\t  vcpu->arch.dr7, vcpu->arch.db);\n"
+        "\n"
+        "\t\tkvm_queue_exception_p(vcpu, DB_VECTOR, realpc_db6);\n"
+        "\t}"
+    )
+    src = src.replace(anchor, replacement, 1)
+    print("gated kvm_vcpu_do_singlestep (realpc_singlestep_bp)")
+
 # 6. In cpuid.c: detect the QEMU realpc-cloak marker, record the VM, strip the marker, and for a
 # cloaked VM clear the hypervisor bit and the KVM signature/feature leaves. Non-cloaked VMs are
 # untouched. This runs when userspace installs the vCPU CPUID, not in the timing path.
