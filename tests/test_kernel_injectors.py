@@ -109,9 +109,14 @@ class InjectorTest(unittest.TestCase):
         self.assertIn("realpc_kvm_msr_gp", patched)
         self.assertIn("realpc_is_cloaked(vcpu->kvm) &&", patched)
         self.assertIn("msr_info->index >= 0x4b564d00", patched)
-        self.assertIn("msr_info->index <= 0x4b564d08", patched)
+        self.assertIn("msr_info->index <= 0x4b564dff", patched)
         self.assertIn("!msr_info->host_initiated", patched)
         self.assertLess(patched.index("realpc_kvm_msr_gp"), patched.index("switch (msr_info->index)"))
+        # T2: cloaked VMs disable the FIX_HYPERCALL_INSN quirk (wrong-vendor hypercall -> #UD),
+        # set inside realpc_set_cloaked so it is gated to the cloak registry.
+        self.assertIn("kvm->arch.disabled_quirks |= KVM_X86_QUIRK_FIX_HYPERCALL_INSN", patched)
+        self.assertLess(patched.index("void realpc_set_cloaked"),
+                        patched.index("kvm->arch.disabled_quirks |= KVM_X86_QUIRK_FIX_HYPERCALL_INSN"))
         # cpuid.c: detect+strip the marker, then hide only when cloaked.
         self.assertIn("realpc_cloak_marker", cpuid)
         self.assertIn("entry->function == 0x4F4C5043", cpuid)

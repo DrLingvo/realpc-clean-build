@@ -98,8 +98,16 @@ void realpc_set_cloaked(struct kvm *kvm)
 \t\tif (!realpc_cloak_vms[i] && slot < 0)
 \t\t\tslot = i;
 \t}
-\tif (slot >= 0)
+\tif (slot >= 0) {
 \t\trealpc_cloak_vms[slot] = kvm;
+\t\t/* realpc T2: for this cloaked VM, disable KVM's FIX_HYPERCALL_INSN quirk so a
+\t\t * wrong-vendor hypercall insn (VMMCALL on Intel / VMCALL on AMD) takes a real
+\t\t * hardware #UD instead of KVM rewriting the instruction bytes -- no emulator
+\t\t * patch path, no CR2 side effect. Per-VM: only VMs recorded here are affected;
+\t\t * every other guest keeps stock KVM quirk behaviour. Equivalent to userspace
+\t\t * KVM_CAP_DISABLE_QUIRKS2 but scoped to the cloak registry we already own. */
+\t\tkvm->arch.disabled_quirks |= KVM_X86_QUIRK_FIX_HYPERCALL_INSN;
+\t}
 \tspin_unlock_irqrestore(&realpc_cloak_lock, flags);
 }
 
@@ -193,12 +201,16 @@ if "realpc_kvm_msr_gp" not in src:
         raise SystemExit("Cannot find KVM MSR handler body")
     patch = """
 \t/* realpc_kvm_msr_gp: a cloaked GUEST's RDMSR of KVM MSRs raises #GP (bare metal has no such
-\t * MSRs). Host-initiated reads from QEMU (KVM_GET_MSRS for state save/restore) are served, or
-\t * QEMU aborts on start/migration with a kvm_get_msrs assertion. */
+\t * MSRs). The whole architectural KVM MSR range 0x4b564d00-0x4b564dff is gated, not just the
+\t * currently-defined MSRs: detectors probe the entire ASCII-tag range, and a hole (some index
+\t * served, some #GP) is itself a tell. Unknown MSRs OUTSIDE this range keep KVM's stock
+\t * behaviour (suppressing #GP for them would be a detect of its own). Host-initiated reads from
+\t * QEMU (KVM_GET_MSRS for state save/restore) are always served, or QEMU aborts on
+\t * start/migration with a kvm_get_msrs assertion. */
 \tif (realpc_is_cloaked(vcpu->kvm) &&
 \t    !msr_info->host_initiated &&
 \t    msr_info->index >= 0x4b564d00 &&
-\t    msr_info->index <= 0x4b564d08)
+\t    msr_info->index <= 0x4b564dff)
 \t\treturn 1;
 """
     src = src[:brace + 1] + patch + src[brace + 1:]
