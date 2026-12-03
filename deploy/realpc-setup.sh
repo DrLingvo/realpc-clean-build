@@ -65,7 +65,7 @@ CFG_SOURCE_ASSET="SOURCE-COMMIT"
 
 set -uo pipefail
 
-SCRIPT_VERSION="1.12.0"  # shown at startup; bump on every change to this script
+SCRIPT_VERSION="1.13.0"  # shown at startup; bump on every change to this script
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SELF_NAME%.*}"
@@ -875,6 +875,38 @@ install_selected_module(){
 }
 
 # CHECK
+# T4 cloak self-test (host side). A VM is actually cloaked only when BOTH hold: the on-disk kvm.ko
+# carries the realpc patch, AND that VM's generated args set the realpc-cloak marker. A mismatch
+# (VM marked but module stock, or module patched but VM not marked) is a silent "anti-detection is
+# off" footgun, so report it loudly. The in-guest CPUID surface is confirmed separately by
+# cloak-selftest.exe run inside the VM.
+vm_cloak_marked(){ # $1 = vmid; returns 0 when that VM's args request the cloak
+  local vmid="$1" pargs="$WORKDIR/profiles/$vmid/profile.args"
+  { [[ -f "$pargs" ]] && grep -q 'realpc-cloak=on' "$pargs"; } && return 0
+  qm config "$vmid" 2>/dev/null | grep -q 'realpc-cloak=on' && return 0
+  return 1
+}
+cloak_report(){
+  local mod_ok=0; mod_is_ours && mod_ok=1
+  if [[ -n "$VMID" ]]; then
+    if vm_cloak_marked "$VMID"; then
+      if [[ "$mod_ok" == 1 ]]; then
+        ok "Cloak: VM $VMID is marked (realpc-cloak=on) and the on-disk kvm.ko honors it"
+        info "Confirm in-guest: run cloak-selftest.exe inside VM $VMID"
+      else
+        err "Cloak: VM $VMID is marked realpc-cloak=on but the on-disk kvm.ko is stock -- anti-detection is OFF for this VM. Install the open module: --mode strong"
+      fi
+    else
+      echo "Cloak:        VM $VMID is not marked for cloak (stock KVM for this guest)"
+      [[ "$mod_ok" == 1 ]] && info "Enable it with: --mode configvm --vmid $VMID --cloak"
+    fi
+  elif [[ "$mod_ok" == 1 ]]; then
+    echo "Cloak:        on-disk kvm.ko can cloak; pass --vmid N to check a specific VM"
+  else
+    echo "Cloak:        on-disk kvm.ko is stock (no per-VM cloak until --mode strong)"
+  fi
+}
+
 do_check(){
   echo "--- Status ------------------------------------------------"
   command -v pveversion >/dev/null && echo "PVE:          $(pveversion|head -1)" || warn "pveversion not found; is this a Proxmox node?"
@@ -897,6 +929,7 @@ do_check(){
   [[ -d /sys/module/kvm ]] && echo "KVM:          module loaded" || echo "KVM:          module not loaded"
   local run; run="$(qm list 2>/dev/null|awk '$3=="running"{print $1}'|tr '\n' ' ')"
   [[ -n "$run" ]] && warn "Running VMs: $run"
+  cloak_report
   echo "-----------------------------------------------------------"
 }
 
