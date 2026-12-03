@@ -162,8 +162,14 @@ class InjectorTest(unittest.TestCase):
         self.assertIn("realpc_db6 |= kvm_vcpu_check_hw_bp(kvm_get_linear_rip(vcpu), 0,", patched)
         self.assertIn("(vcpu->arch.dr7 & DR7_BP_EN_MASK) &&", patched)
         self.assertIn("!kvm_is_code_breakpoint_inhibited(vcpu)", patched)
-        ss = patched.index("realpc_singlestep_bp")
+        ss = patched.index("realpc_singlestep_bp, T3")
         self.assertIn("realpc_is_cloaked(vcpu->kvm)", patched[ss:ss + 800])
+        # Forward prototype for the static helper, emitted before the do_singlestep definition so
+        # the call compiles regardless of where the kernel defines it (pve 7.0.14 defines it below).
+        self.assertIn("static bool kvm_is_code_breakpoint_inhibited(struct kvm_vcpu *vcpu);", patched)
+        self.assertLess(
+            patched.index("static bool kvm_is_code_breakpoint_inhibited(struct kvm_vcpu *vcpu);"),
+            patched.index("static int kvm_vcpu_do_singlestep(struct kvm_vcpu *vcpu)\n{"))
         # The host-debugger single-step branch is left untouched.
         self.assertIn("kvm_run->debug.arch.dr6 = DR6_BS | DR6_ACTIVE_LOW;", patched)
         self.assertIn("kvm_run->exit_reason = KVM_EXIT_DEBUG;", patched)

@@ -260,6 +260,26 @@ if "realpc_singlestep_bp" not in src:
         raise SystemExit(
             "realpc T3: expected exactly one single-step DR6_BS queue site in "
             "kvm_vcpu_do_singlestep, found %d" % occurrences)
+    # kvm_is_code_breakpoint_inhibited is static and, in some kernels (e.g. pve 7.0.14), is defined
+    # AFTER kvm_vcpu_do_singlestep, so a bare call hits -Werror=implicit-function-declaration. Emit a
+    # file-scope forward prototype right before the do_singlestep definition. Declaring a static
+    # function ahead of its definition is legal and order-independent: a redundant prototype (kernels
+    # that define it earlier) is harmless and cannot conflict. kvm_vcpu_check_hw_bp is left alone --
+    # it already resolves before this call site. (The prototype text below is matched verbatim
+    # against this kernel's own definition.)
+    ss_sig = "static int kvm_vcpu_do_singlestep(struct kvm_vcpu *vcpu)"
+    if ss_sig not in src:
+        raise SystemExit("realpc T3: cannot find kvm_vcpu_do_singlestep definition")
+    ss_brace = find_body_open_brace(src, ss_sig)
+    ss_def = src.rindex(ss_sig, 0, ss_brace)
+    ss_line = src.rfind("\n", 0, ss_def) + 1
+    proto = (
+        "/* realpc anti-detection (realpc_singlestep_bp): forward prototype so the T3 patch inside\n"
+        " * kvm_vcpu_do_singlestep can call this static helper regardless of where the kernel defines\n"
+        " * it (pve 7.0.14 defines it below this function). */\n"
+        "static bool kvm_is_code_breakpoint_inhibited(struct kvm_vcpu *vcpu);\n"
+    )
+    src = src[:ss_line] + proto + src[ss_line:]
     replacement = (
         "\t/* realpc anti-detection (realpc_singlestep_bp, T3): fold any enabled guest code\n"
         "\t * breakpoint at the resulting RIP into the single-step DR6 so BS and Bn arrive together,\n"
