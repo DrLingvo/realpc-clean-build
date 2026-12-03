@@ -1,0 +1,34 @@
+{
+  "_comment": "Post-Phase-1 re-measurement in guest VM 100 (Test-Win10) on release build-20261203-065702, AFTER the full timing hardening (CPUID.15/16 passthrough, cpu-pm + --affinity pinning, guest QPC=TSC). Captured with timing-probe v1.1.0. TSC-tick medians. Compare with measured-vm100-phase0.json.",
+  "probe_version": "1.1.0",
+  "release": "build-20261203-065702",
+  "measured": "2026-12-03",
+  "identity": {
+    "hv_present": 0,
+    "invariant_tsc": 1,
+    "base_mhz_cpuid16": 2000,
+    "cpuid15_num": 166,
+    "cpuid15_den": 2,
+    "cpuid15_crystal_hz": 0,
+    "tsc_wall_mhz": 1992.0,
+    "qpc_mhz": 10.0
+  },
+  "latency_ticks": {
+    "rdtsc_rdtsc": 14,
+    "rdtsc_rdtscp": 18,
+    "rdtsc_cpuid_rdtsc": 1540,
+    "qpc_call": 36
+  },
+  "crosscore": {
+    "cores_visited": 16,
+    "migrated": true,
+    "min_adjacent_delta": 14472,
+    "verdict": "in sync"
+  },
+  "derived": {
+    "cpuid_ref_ratio": 110.0,
+    "qpc_source": "TSC-backed",
+    "abs_latency_12000": "ok"
+  },
+  "notes": "CPUID.15H/16H now match the physical i7-10700T (base 2000, num/den 166/2, crystal 0 as on Comet Lake) via the QEMU 0x15/0x16 passthrough patch. Every closable timing sub-check is native; the only surviving VM::TIMER signal is rdtsc_cpuid_rdtsc (VMX CPUID-exit, irreducible). hv_vendor field from leaf 0x40000000 is undefined when hv_present=0 (probe cosmetic, not a tell)."
+}
