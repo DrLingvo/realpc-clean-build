@@ -26,8 +26,9 @@ def main():
             assert len(data) >= 36 and struct.unpack_from("<I", data, 4)[0] == len(data)
             assert sum(data) & 0xFF == 0, f"bad checksum: {name}"
             assert data[28:32] == b"INTL", f"compiler mismatch: {name}"
+            assert data[10:16] == b"DELL  ", f"OEM ID must be the coherent Dell host vendor (DELL): {name}"
         data = (out / "ssdt.aml").read_bytes()
-        assert data[10:16] == b"ALASKA" and data[16:24] == b"A M I   "
+        assert data[10:16] == b"DELL  " and data[16:24] == b"CBX3    "
         disassembly = run(["iasl", "-d", str(out / "ssdt.aml")]).stdout
         dsl = (out / "ssdt.dsl").read_text()
         for forbidden in ("Device (EC)", "Device (HPET)", "Device (PWRB)",

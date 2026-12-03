@@ -1,6 +1,6 @@
 {
   "_comment": "Detectability thresholds. The robust signals are SHAPE/ratio based (coefficient of variation, timer-ratio stability, capability presence), not absolute cycle counts, which depend on CPU frequency and microarchitecture. Absolute cycle bounds are given only as coarse sanity rails. Sources: Intel SDM Vol.3; AMD PPR; and measured ranges. Treat these as advisory — tune per host.",
-  "_updated": "2026-11-22",
+  "_updated": "2026-12-03",
 
   "rdtsc_cpuid_rdtsc": {
     "_source": "Intel SDM + measured (Coffee Lake / Zen3)",

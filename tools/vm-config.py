@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Render a coherent Strong-real PVE main section without touching snapshots."""
-__version__ = "1.6.0"  # bump on every change to this script
+__version__ = "1.9.0"  # bump on every change to this script
 import argparse
 import importlib.util
 import json
@@ -200,8 +200,8 @@ def render(text, profile, sizes, acpi_dir, fragment_args="", allow_inexact=False
         value = current[old_key]
         put(main, old_key, None)
         put(main, key, value)
-        properties = f"device.{key}." + DISK.qemu_properties(identity)
-        disk_args.append("-set " + shlex.quote(properties))
+        for prop, value in DISK.qemu_properties(identity):
+            disk_args.append("-set " + shlex.quote(f"device.{key}.{prop}={value}"))
 
     put(main, "machine", "q35")
     put(main, "bios", "ovmf")
@@ -221,12 +221,34 @@ def render(text, profile, sizes, acpi_dir, fragment_args="", allow_inexact=False
     if not any(re.match(r"hostpci\d+:", line) and "00:02.0" in line for line in main):
         put(main, "vga", "std")
 
-    args = profile["args"]
+    # QEMU's q35 default is fixed at 16 GiB per SMBIOS DIMM. Pass the size selected above so
+    # type 16/type 17 describe the same number of modules as this VM's memory configuration.
+    args, type17_count = re.subn(
+        r"(-smbios type=17,)", rf"\g<1>size={module_mb},", profile["args"])
+    if type17_count != 1:
+        raise ValueError("Strong-real profile requires exactly one SMBIOS type 17 template")
     for path in summary.get("smbios_files", []):
+        args += " -smbios file=" + shlex.quote(path)
+    # QEMU builds type 16/17/19 but never type 20 (Memory Device Mapped Address), so Windows
+    # leaves Win32_MemoryDevice empty and al-khaser flags it. Inject one type 20 per modeled
+    # DIMM, pointing at QEMU's own type 17/19 handles, so the class is populated.
+    for path in SMBIOS.write_memory_mapped_records(acpi_dir, memory_mb // module_mb, module_mb):
         args += " -smbios file=" + shlex.quote(path)
     if summary["host_vendor"] == "intel":
         args += " -device host-sensors"
     args += " " + " ".join(disk_args)
+    # Present the host's true SMT topology. Proxmox's own -smp (built from cores/sockets) uses
+    # threads=1, so the guest sees sockets*cores logical CPUs and the CPU brand string's expected
+    # thread count (e.g. i7-10700T => 16) no longer matches hardware_concurrency (vmaware
+    # INTEL_THREAD_MISMATCH). Append an -smp carrying the real threads-per-core: QEMU takes the
+    # last -smp on the command line and Proxmox appends args: verbatim at the very end, so this
+    # overrides the native one. SMBIOS type 4 then auto-reports the matching core/thread counts.
+    # maxcpus must equal the topology product: QEMU merges repeated -smp options field by
+    # field, so Proxmox's own maxcpus (= sockets*cores, threads=1) would otherwise stay and
+    # conflict with the product once threads>1 ("Invalid CPU topology ... != maxcpus").
+    total_cpus = topology["sockets"] * topology["cores"] * topology["threads"]
+    args += (f" -smp {total_cpus},sockets={topology['sockets']},"
+             f"cores={topology['cores']},threads={topology['threads']},maxcpus={total_cpus}")
     # Only our SSDT is injected. WSMT is provided (once) by the patched OVMF firmware; injecting a
     # second copy via -acpitable produced a duplicate WSMT signature that fingerprinting flags.
     args = f"-acpitable file={acpi_dir}/ssdt.aml " + args
@@ -241,6 +263,7 @@ def render(text, profile, sizes, acpi_dir, fragment_args="", allow_inexact=False
 
 
 def main_cli():
+    print(f"vm-config.py version {__version__}", flush=True)
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
     parser.add_argument("--profile")

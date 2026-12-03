@@ -98,8 +98,16 @@ void realpc_set_cloaked(struct kvm *kvm)
 \t\tif (!realpc_cloak_vms[i] && slot < 0)
 \t\t\tslot = i;
 \t}
-\tif (slot >= 0)
+\tif (slot >= 0) {
 \t\trealpc_cloak_vms[slot] = kvm;
+\t\t/* realpc T2: for this cloaked VM, disable KVM's FIX_HYPERCALL_INSN quirk so a
+\t\t * wrong-vendor hypercall insn (VMMCALL on Intel / VMCALL on AMD) takes a real
+\t\t * hardware #UD instead of KVM rewriting the instruction bytes -- no emulator
+\t\t * patch path, no CR2 side effect. Per-VM: only VMs recorded here are affected;
+\t\t * every other guest keeps stock KVM quirk behaviour. Equivalent to userspace
+\t\t * KVM_CAP_DISABLE_QUIRKS2 but scoped to the cloak registry we already own. */
+\t\tkvm->arch.disabled_quirks |= KVM_X86_QUIRK_FIX_HYPERCALL_INSN;
+\t}
 \tspin_unlock_irqrestore(&realpc_cloak_lock, flags);
 }
 
@@ -193,12 +201,16 @@ if "realpc_kvm_msr_gp" not in src:
         raise SystemExit("Cannot find KVM MSR handler body")
     patch = """
 \t/* realpc_kvm_msr_gp: a cloaked GUEST's RDMSR of KVM MSRs raises #GP (bare metal has no such
-\t * MSRs). Host-initiated reads from QEMU (KVM_GET_MSRS for state save/restore) are served, or
-\t * QEMU aborts on start/migration with a kvm_get_msrs assertion. */
+\t * MSRs). The whole architectural KVM MSR range 0x4b564d00-0x4b564dff is gated, not just the
+\t * currently-defined MSRs: detectors probe the entire ASCII-tag range, and a hole (some index
+\t * served, some #GP) is itself a tell. Unknown MSRs OUTSIDE this range keep KVM's stock
+\t * behaviour (suppressing #GP for them would be a detect of its own). Host-initiated reads from
+\t * QEMU (KVM_GET_MSRS for state save/restore) are always served, or QEMU aborts on
+\t * start/migration with a kvm_get_msrs assertion. */
 \tif (realpc_is_cloaked(vcpu->kvm) &&
 \t    !msr_info->host_initiated &&
 \t    msr_info->index >= 0x4b564d00 &&
-\t    msr_info->index <= 0x4b564d08)
+\t    msr_info->index <= 0x4b564dff)
 \t\treturn 1;
 """
     src = src[:brace + 1] + patch + src[brace + 1:]
@@ -230,6 +242,64 @@ if "realpc_cloak_prototypes" not in src:
     proto_at = src.rfind("\n", 0, earliest) + 1
     src = src[:proto_at] + protos + src[proto_at:]
 
+# 7. realpc T3 (DR6.B0 on single-step). On bare-metal Intel, a TF single-step whose resulting RIP
+# also matches an ENABLED guest code breakpoint delivers ONE #DB with both DR6.BS (single-step
+# done) and the matching DR6.Bn (code breakpoint) set. Stock KVM's kvm_vcpu_do_singlestep queues
+# the #DB with DR6_BS only, so a guest that arms DR0 on the instruction right after an emulated
+# CPUID sees BS without B0 -- the vmaware VM::TRAP "hypervisor interception" tell (measured guest
+# DR6 0xffff4ff0 vs bare-metal 0xffff4ff1). For a CLOAKED guest only, recompute the code-breakpoint
+# bits at the current RIP -- exactly as kvm_vcpu_check_code_breakpoint already does for the guest's
+# own dr7 (same kvm_vcpu_check_hw_bp / DR7_BP_EN_MASK / kvm_is_code_breakpoint_inhibited helpers,
+# all in scope here) -- and OR them into the single-step payload. Non-cloaked guests keep the stock
+# DR6_BS-only behaviour. The anchor queues DR6_BS literally and is unique: the breakpoint-match
+# site in kvm_vcpu_check_code_breakpoint queues a computed `dr6`, not DR6_BS.
+if "realpc_singlestep_bp" not in src:
+    anchor = "\tkvm_queue_exception_p(vcpu, DB_VECTOR, DR6_BS);"
+    occurrences = src.count(anchor)
+    if occurrences != 1:
+        raise SystemExit(
+            "realpc T3: expected exactly one single-step DR6_BS queue site in "
+            "kvm_vcpu_do_singlestep, found %d" % occurrences)
+    # kvm_is_code_breakpoint_inhibited is static and, in some kernels (e.g. pve 7.0.14), is defined
+    # AFTER kvm_vcpu_do_singlestep, so a bare call hits -Werror=implicit-function-declaration. Emit a
+    # file-scope forward prototype right before the do_singlestep definition. Declaring a static
+    # function ahead of its definition is legal and order-independent: a redundant prototype (kernels
+    # that define it earlier) is harmless and cannot conflict. kvm_vcpu_check_hw_bp is left alone --
+    # it already resolves before this call site. (The prototype text below is matched verbatim
+    # against this kernel's own definition.)
+    ss_sig = "static int kvm_vcpu_do_singlestep(struct kvm_vcpu *vcpu)"
+    if ss_sig not in src:
+        raise SystemExit("realpc T3: cannot find kvm_vcpu_do_singlestep definition")
+    ss_brace = find_body_open_brace(src, ss_sig)
+    ss_def = src.rindex(ss_sig, 0, ss_brace)
+    ss_line = src.rfind("\n", 0, ss_def) + 1
+    proto = (
+        "/* realpc anti-detection (realpc_singlestep_bp): forward prototype so the T3 patch inside\n"
+        " * kvm_vcpu_do_singlestep can call this static helper regardless of where the kernel defines\n"
+        " * it (pve 7.0.14 defines it below this function). */\n"
+        "static bool kvm_is_code_breakpoint_inhibited(struct kvm_vcpu *vcpu);\n"
+    )
+    src = src[:ss_line] + proto + src[ss_line:]
+    replacement = (
+        "\t/* realpc anti-detection (realpc_singlestep_bp, T3): fold any enabled guest code\n"
+        "\t * breakpoint at the resulting RIP into the single-step DR6 so BS and Bn arrive together,\n"
+        "\t * matching bare-metal #DB accounting. Cloaked guests only; mirrors the guest-dr7 path of\n"
+        "\t * kvm_vcpu_check_code_breakpoint. */\n"
+        "\t{\n"
+        "\t\tunsigned long realpc_db6 = DR6_BS;\n"
+        "\n"
+        "\t\tif (realpc_is_cloaked(vcpu->kvm) &&\n"
+        "\t\t    (vcpu->arch.dr7 & DR7_BP_EN_MASK) &&\n"
+        "\t\t    !kvm_is_code_breakpoint_inhibited(vcpu))\n"
+        "\t\t\trealpc_db6 |= kvm_vcpu_check_hw_bp(kvm_get_linear_rip(vcpu), 0,\n"
+        "\t\t\t\t\t\t\t  vcpu->arch.dr7, vcpu->arch.db);\n"
+        "\n"
+        "\t\tkvm_queue_exception_p(vcpu, DB_VECTOR, realpc_db6);\n"
+        "\t}"
+    )
+    src = src.replace(anchor, replacement, 1)
+    print("gated kvm_vcpu_do_singlestep (realpc_singlestep_bp)")
+
 # 6. In cpuid.c: detect the QEMU realpc-cloak marker, record the VM, strip the marker, and for a
 # cloaked VM clear the hypervisor bit and the KVM signature/feature leaves. Non-cloaked VMs are
 # untouched. This runs when userspace installs the vCPU CPUID, not in the timing path.
@@ -253,7 +323,15 @@ if "realpc_cloak_marker" not in cpuid:
         "\t\tentry = &vcpu->arch.cpuid_entries[i];\n"
         "\t\tif (entry->function == " + MARKER_FUNCTION + " && entry->eax == " + MARKER_EAX + ") {\n"
         "\t\t\trealpc_set_cloaked(vcpu->kvm);\n"
-        "\t\t\tmemset(entry, 0, sizeof(*entry));\n"
+        "\t\t\t/* Remove the marker entry entirely -- shift the tail down and shrink nent --\n"
+        "\t\t\t * so cpuid_entries stays well-formed and sorted. Zeroing it instead left a\n"
+        "\t\t\t * stray function=0 duplicate that corrupted CPUID emulation and reset the\n"
+        "\t\t\t * guest at the UEFI boot loader (bootmgfw.efi): the cloak bootloop. */\n"
+        "\t\t\tmemmove(entry, entry + 1,\n"
+        "\t\t\t        (vcpu->arch.cpuid_nent - i - 1) * sizeof(*entry));\n"
+        "\t\t\tvcpu->arch.cpuid_nent--;\n"
+        "\t\t\ti--;\n"
+        "\t\t\tcontinue;\n"
         "\t\t}\n"
         "\t}\n"
         "\n"
@@ -267,8 +345,14 @@ if "realpc_cloak_marker" not in cpuid:
         "\t\tfor (i = 0; i < vcpu->arch.cpuid_nent; i++) {\n"
         "\t\t\tentry = &vcpu->arch.cpuid_entries[i];\n"
         "\t\t\tif (entry->function == KVM_CPUID_SIGNATURE ||\n"
-        "\t\t\t    entry->function == KVM_CPUID_FEATURES)\n"
-        "\t\t\t\tmemset(entry, 0, sizeof(*entry));\n"
+        "\t\t\t    entry->function == KVM_CPUID_FEATURES) {\n"
+        "\t\t\t\t/* Remove, don't zero: a zeroed entry becomes a stray function=0\n"
+        "\t\t\t\t * duplicate that corrupts CPUID emulation (same bootloop class). */\n"
+        "\t\t\t\tmemmove(entry, entry + 1,\n"
+        "\t\t\t\t        (vcpu->arch.cpuid_nent - i - 1) * sizeof(*entry));\n"
+        "\t\t\t\tvcpu->arch.cpuid_nent--;\n"
+        "\t\t\t\ti--;\n"
+        "\t\t\t}\n"
         "\t\t}\n"
         "\t}\n"
         "\n"

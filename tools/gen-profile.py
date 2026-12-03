@@ -12,8 +12,8 @@ Two outputs, because the SMBIOS story is split across build time and run time:
                    disk serial prefix, battery/PSU). Apply by rebuilding with it merged into
                    config.env. Only needed when the profile's memory type/form factor differ
                    from the build you already have.
-  * profile.args — the per-VM `args:` line (-smbios type 0/1/2/3/4/17, -cpu ...). Works with
-                   any build, no rebuild. Sets board/BIOS/CPU strings and the type-17
+  * profile.args — the per-VM `args:` line (-smbios type 0/1/2/3/4/11/17, -cpu ...). Works
+                   with any build, no rebuild. Sets board/BIOS/CPU strings and the type-17
                    manufacturer/part/speed/serial (memory TYPE byte and FORM FACTOR are not
                    settable via -smbios, hence profile.env).
 
@@ -34,7 +34,7 @@ import uuid
 import importlib.util
 from pathlib import Path
 
-__version__ = "1.1.0"  # bump on every change to this script
+__version__ = "1.6.1"  # bump on every change to this script
 
 CHIPSET_SPEC = importlib.util.spec_from_file_location(
     "chipset_map", str(Path(__file__).with_name("chipset_map.py")))
@@ -65,6 +65,31 @@ MEM_CLASS = {
 FF_NAME = {DIMM: "DIMM", SODIMM: "SODIMM"}
 
 AMI = "American Megatrends International, LLC."
+
+
+def load_skin(path):
+    """Load and validate a hardware-skin JSON produced by realpc-skin-collect.py.
+
+    A skin carries one real donor machine's identity: SMBIOS bios/system/baseboard/chassis
+    strings, ACPI OEM id/table-id, and the PCI subsystem id. It drives the per-VM -smbios
+    type 0/1/2/3/11 overrides and a per-VM -machine x-oem-id/x-oem-table-id. The guest CPU
+    (SMBIOS type 4) is NOT taken from the skin: Strong-real pins type 4 to the real host CPU,
+    so a skin is only coherent on a host whose CPU matches the donor's (checked in main()).
+    """
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    sm = data.get("smbios") or {}
+    for section in ("bios", "system", "baseboard", "chassis"):
+        if not isinstance(sm.get(section), dict):
+            raise ValueError(f"skin {path}: missing smbios.{section}")
+    oem = data.get("acpi_oem") or {}
+    oem_id = oem.get("id", "")
+    oem_table_id = oem.get("table_id", "")
+    # ACPI header fields are fixed-width: OEM ID 6 bytes, OEM Table ID 8 bytes. QEMU's
+    # x-oem-id setter strncpy()s the value as-is, so the skin must hold the exact bytes
+    # (space-padded, e.g. "DELL  " / "CBX3    ") or the per-VM OEM would differ from a real one.
+    if len(oem_id) > 6 or len(oem_table_id) > 8:
+        raise ValueError(f"skin {path}: acpi_oem id must be <=6 and table_id <=8 bytes")
+    return data
 
 # Nominal base frequency (Hz) per CPU model, matched by substring of the model string.
 # This is the frequency a detector expects from CPUID.16H / the model's spec sheet, and the
@@ -406,7 +431,8 @@ def detect_host_caches():
 
 
 def gen(platform, kind, host_sensors, pmu=True, tsc_pin=False, host_vendor="unknown",
-        cpu_source="host", host_cpu_model=None, cpu_model=None, chipset_map=None, cloak=True):
+        cpu_source="host", host_cpu_model=None, cpu_model=None, chipset_map=None, cloak=False,
+        cpu_pm=False, skin=None):
     p = PLATFORMS[platform]
     if host_vendor != "unknown" and host_vendor != platform_vendor(platform):
         raise ValueError(f"platform {platform} does not match {host_vendor} host CPU")
@@ -444,11 +470,60 @@ def gen(platform, kind, host_sensors, pmu=True, tsc_pin=False, host_vendor="unkn
     sys_uuid = str(uuid.UUID(int=random.getrandbits(128), version=4))
     oui = random.choice(p["oui"])
     mac = oui + ":" + ":".join(rnd_hex(2) for _ in range(3))
-    bios_ver, bios_date, bios_release = BOARD_BIOS[board_model]
-    if p.get("bios_vendor_oem"):
-        bios_vendor = {"LENOVO": "LENOVO", "Dell Inc.": "Dell Inc.", "HP": "HP"}[board_vendor]
+    family = "Notebook" if p["chassis"] == 10 else ("Server" if p["chassis"] == 23 else "Desktop")
+
+    # Identity strings. Default (no skin): system, baseboard and chassis all read as one board,
+    # which is how the random/platform profiles have always rendered. A skin separates them,
+    # because a real OEM machine has distinct system product ("OptiPlex 5080"), baseboard part
+    # ("0D9JG3") and chassis maker.
+    system_manufacturer = board_vendor
+    system_product = board_model
+    system_family = family
+    system_sku = board_model
+    baseboard_manufacturer = board_vendor
+    baseboard_product = board_model
+    chassis_manufacturer = board_vendor
+    chassis_type = p["chassis"]
+    oem_id = oem_table_id = None
+    skin_subsys = None
+
+    if skin:
+        sm = skin["smbios"]
+        bios_vendor = sm["bios"].get("vendor") or AMI
+        bios_ver = sm["bios"].get("version", "")
+        bios_date = sm["bios"].get("date", "")
+        bios_release = sm["bios"].get("release", bios_ver)
+        system_manufacturer = sm["system"].get("manufacturer", board_vendor)
+        system_product = sm["system"].get("product", board_model)
+        system_family = sm["system"].get("family") or family
+        system_sku = sm["system"].get("sku") or system_product
+        baseboard_manufacturer = sm["baseboard"].get("manufacturer", system_manufacturer)
+        baseboard_product = sm["baseboard"].get("product", board_model)
+        chassis_manufacturer = sm["chassis"].get("manufacturer", system_manufacturer)
+        try:
+            chassis_type = int(sm["chassis"].get("type", p["chassis"]))
+        except (TypeError, ValueError):
+            chassis_type = p["chassis"]
+        board_vendor, board_model = baseboard_manufacturer, baseboard_product
+        mem = sm.get("memory")
+        if isinstance(mem, dict) and mem.get("part"):
+            mem_vendor = mem.get("manufacturer", mem_vendor)
+            mem_part = mem["part"]
+            speed = int(mem.get("speed", speed))
+        oem = skin.get("acpi_oem") or {}
+        oem_id = oem.get("id") or None
+        oem_table_id = oem.get("table_id") or None
+        sub = skin.get("pci_subsystem") or {}
+        if sub.get("vendor") and sub.get("device"):
+            sv = int(str(sub["vendor"]), 16) if isinstance(sub["vendor"], str) else int(sub["vendor"])
+            sd = int(str(sub["device"]), 16) if isinstance(sub["device"], str) else int(sub["device"])
+            skin_subsys = (f"0x{sv:04x}", f"0x{sd:04x}")
     else:
-        bios_vendor = p["bios_vendor"]
+        bios_ver, bios_date, bios_release = BOARD_BIOS[board_model]
+        if p.get("bios_vendor_oem"):
+            bios_vendor = {"LENOVO": "LENOVO", "Dell Inc.": "Dell Inc.", "HP": "HP"}[board_vendor]
+        else:
+            bios_vendor = p["bios_vendor"]
     processor_id = detect_host_processor_id()
 
     env = {
@@ -468,13 +543,27 @@ def gen(platform, kind, host_sensors, pmu=True, tsc_pin=False, host_vendor="unkn
         subvendor, subdevice = CHIPSET.subsystem_identity(chipset_record)
         env["SUBSYS_VENDOR_HEX"] = f"0x{subvendor:04x}"
         env["SUBSYS_DEVICE_HEX"] = f"0x{subdevice:04x}"
+    # A skin's subsystem id wins: record it so a rebuild with STRONG_SUBSYS_IDS=1 reproduces the
+    # donor board's onboard-device subsystem. Per-VM subsystem (a machine property) is a later
+    # build; until then this is the build-time fallback and matches the active skin's board.
+    if skin_subsys:
+        env["SUBSYS_VENDOR_HEX"], env["SUBSYS_DEVICE_HEX"] = skin_subsys
 
     # -cpu options: a real CPU exposes an architectural PMU (CPUID.0AH) and a fixed TSC
     # frequency. pmu=on turns on KVM's in-guest PMU so CPUID.0AH is non-zero (its absence is
     # a VM tell). tsc-frequency pins the reported/measured TSC rate to the claimed model's
     # base clock (opt-in; see the warning in main()).
+    # invtsc exposes CPUID.80000007H:EDX.invtsc (invariant TSC), which every modern physical
+    # CPU reports; it also keeps the guest TSC stable, reducing the jitter that timing-based
+    # hypervisor checks look for. Real hardware has it, so expose it unconditionally.
     cpu_opts = ["host", "host-cache-info=on", "hypervisor=off",
-                "vmware-cpuid-freq=false", "enforce=false", "host-phys-bits=true"]
+                # kvm=off hides the KVM paravirt CPUID leaf (0x40000000) for THIS VM only,
+                # replacing the old host-wide source edit. kvm-pv-enforce-cpuid=on makes the
+                # guest fault (#GP) on any KVM PV MSR/hypercall not advertised in CPUID, so
+                # stock KVM enforces it without a custom kernel module.
+                "kvm=off", "kvm-pv-enforce-cpuid=on",
+                "vmware-cpuid-freq=false", "enforce=false", "host-phys-bits=true",
+                "invtsc"]
     if pmu:
         cpu_opts.append("pmu=on")
     tsc_hz = cpu_base_hz(cpu) if tsc_pin else None
@@ -486,22 +575,53 @@ def gen(platform, kind, host_sensors, pmu=True, tsc_pin=False, host_vendor="unkn
     # to VMs carrying this marker, so a host with the module loaded leaves normal VMs untouched.
     if cloak:
         cpu_opts.append("realpc-cloak=on")
-    family = "Notebook" if p["chassis"] == 10 else ("Server" if p["chassis"] == 23 else "Desktop")
+    # Per-VM ACPI OEM: a skin sets x-oem-id / x-oem-table-id on this VM's -machine only, so each
+    # skinned VM carries its donor's OEM without a rebuild and other VMs keep the house default.
+    # The value must be the exact ACPI bytes (space-padded): QEMU strncpy()s it as given. Single-
+    # quote the whole -machine token so embedded spaces survive Proxmox/shell word-splitting.
+    machine_opts = ["vmport=off"]
+    if oem_id:
+        machine_opts.append(f"x-oem-id={oem_id}")
+    if oem_table_id:
+        machine_opts.append(f"x-oem-table-id={oem_table_id}")
+    machine_arg = ",".join(machine_opts)
+    machine_token = f"'{machine_arg}'" if (oem_id or oem_table_id) else machine_arg
     args = (
         "-cpu " + ",".join(cpu_opts) + " "
         f'-smbios type=0,vendor="{qemu_opt(bios_vendor)}",version="{qemu_opt(bios_ver)}",date={qemu_opt(bios_date)},release={qemu_opt(bios_release)},uefi=on '
-        f'-smbios type=1,manufacturer="{qemu_opt(board_vendor)}",product="{qemu_opt(board_model)}",version="1.0",serial={qemu_opt(system_serial)},uuid={sys_uuid},sku="{qemu_opt(board_model)}",family="{qemu_opt(family)}" '
-        f'-smbios type=2,manufacturer="{qemu_opt(board_vendor)}",product="{qemu_opt(board_model)}",version="1.0",serial={qemu_opt(board_serial)},asset={qemu_opt(board_asset)},location="System Board" '
-        f'-smbios type=3,manufacturer="{qemu_opt(board_vendor)}",type={p["chassis"]},version="1.0",serial={qemu_opt(chassis_serial)},asset={qemu_opt(chassis_asset)},sku="{qemu_opt(board_model)}" '
+        f'-smbios type=1,manufacturer="{qemu_opt(system_manufacturer)}",product="{qemu_opt(system_product)}",version="1.0",serial={qemu_opt(system_serial)},uuid={sys_uuid},sku="{qemu_opt(system_sku)}",family="{qemu_opt(system_family)}" '
+        f'-smbios type=2,manufacturer="{qemu_opt(baseboard_manufacturer)}",product="{qemu_opt(baseboard_product)}",version="1.0",serial={qemu_opt(board_serial)},asset={qemu_opt(board_asset)},location="System Board" '
+        f'-smbios type=3,manufacturer="{qemu_opt(chassis_manufacturer)}",type={chassis_type},version="1.0",serial={qemu_opt(chassis_serial)},asset={qemu_opt(chassis_asset)},sku="{qemu_opt(system_sku)}" '
         f'-smbios type=4,sock_pfx="{qemu_opt(p["socket"])}",manufacturer="{qemu_opt(p["cpu_vendor"])}",version="{qemu_opt(cpu)}",processor-id=0x{processor_id:08x} '
+        f'-smbios type=11,value="{qemu_opt(system_manufacturer)}",value="Board: {qemu_opt(baseboard_product)}" '
         f'-smbios type=17,loc_pfx="DIMM",bank="BANK",manufacturer="{qemu_opt(mem_vendor)}",part="{qemu_opt(mem_part)}",speed={speed},serial={qemu_opt(serial17)},asset={qemu_opt(asset17)} '
-        '-smbios type=41,designation="Onboard LAN",kind=ethernet,instance=1,pcidev=net0'
+        '-smbios type=41,designation="Onboard LAN",kind=ethernet,instance=1,pcidev=net0 '
+        # Advertise S3/S4 sleep states. q35 disables them by default, so GetPwrCapabilities()
+        # reports no S1-S4 support (a VM tell vmaware flags). A real desktop advertises S3/S4.
+        '-global ICH9-LPC.disable_s3=0 -global ICH9-LPC.disable_s4=0 '
+        # Fixed-topology desktop: disable CPU-hotplug SMI (a fully populated VM has no hotplug)
+        # and the VMware backdoor I/O port 0x5658 that detectors probe. NOTE: ACPI PCI hotplug
+        # is deliberately LEFT ON. Proxmox q35 attaches the NIC to a hotplug-capable
+        # pcie-root-port, so acpi-pci-hotplug-with-bridge-support=off makes the guest lose the
+        # NIC entirely -- do not re-add it here.
+        '-global ICH9-LPC.x-smi-cpu-hotplug=off '
+        '-global ICH9-LPC.x-smi-cpu-hotunplug=off '
+        '-machine ' + machine_token
     )
+    # cpu-pm=on passes native MWAIT/HLT/PAUSE and per-core APERF/MPERF to the guest, but it is
+    # only correct when every vCPU is pinned 1:1 to a physical core. It stays inert (cpu_pm
+    # defaults off) until the operator pins the vCPUs; enabling it unpinned can idle host
+    # cores other VMs are using.
+    if cpu_pm:
+        args += " -overcommit cpu-pm=on"
     summary = {
         "platform": platform, "kind": kind, "cpu_source": cpu_source,
         "cpu": cpu, "host_vendor": host_vendor,
         "topology": topology, "caches": caches,
-        "board": f"{board_vendor} {board_model}", "socket": p["socket"],
+        "skin": (skin.get("host") or "unnamed") if skin else "none",
+        "acpi_oem": f"{oem_id} / {oem_table_id}" if oem_id else "house default",
+        "system": f"{system_manufacturer} {system_product}",
+        "board": f"{baseboard_manufacturer} {baseboard_product}", "socket": p["socket"],
         "memory": f"{mem_vendor} {mem_part} @ {speed} MT/s (type 0x{mem_type:02x}, {FF_NAME[mem_form]})",
         "bios": f"{bios_vendor} {bios_ver} ({bios_date})", "mac": mac, "uuid": sys_uuid,
         "bios_record": {"vendor": bios_vendor, "version": bios_ver,
@@ -527,6 +647,7 @@ def gen(platform, kind, host_sensors, pmu=True, tsc_pin=False, host_vendor="unkn
 
 
 def main():
+    print(f"gen-profile.py version {__version__}", flush=True)
     ap = argparse.ArgumentParser()
     ap.add_argument("--platform", choices=list(PLATFORMS))
     ap.add_argument("--kind", choices=["gaming", "neutral"], default="neutral")
@@ -541,8 +662,15 @@ def main():
     ap.add_argument("--vmid", help="stable VM identifier recorded in profile.conf")
     ap.add_argument("--out", default=".")
     ap.add_argument("--host-sensors", type=int, choices=[0, 1], default=1)
-    ap.add_argument("--cloak", type=int, choices=[0, 1], default=1,
-                    help="emit the realpc-cloak marker so the patched kvm.ko cloaks only this VM")
+    ap.add_argument("--cpu-pm", type=int, choices=[0, 1], default=0,
+                    help="add -overcommit cpu-pm=on (native MWAIT/HLT + per-core APERF/MPERF); "
+                         "default 0 - only enable after pinning the VM's vCPUs 1:1")
+    ap.add_argument("--cloak", type=int, choices=[0, 1], default=0,
+                    help="emit the realpc-cloak marker so the patched kvm.ko cloaks only this VM "
+                         "(default 0: cloak=on currently bootloops Windows, so it is opt-in)")
+    ap.add_argument("--skin", help="hardware-skin JSON (realpc-skin-collect.py output); applies a "
+                                   "real donor machine's SMBIOS identity and ACPI OEM per VM. "
+                                   "The guest CPU stays the real host CPU (Strong-real).")
     ap.add_argument("--host-vendor", choices=["auto", "intel", "amd", "unknown"], default="auto",
                     help="real host CPU vendor; auto reads /proc/cpuinfo and prevents a "
                          "profile for the other vendor")
@@ -591,11 +719,20 @@ def main():
         ap.error(f"platform {platform} does not match host vendor {host_vendor} and socket {socket or 'unknown'}")
     chipset_path = Path(a.chipset_map)
     chipset_map = json.loads(chipset_path.read_text()) if chipset_path.exists() else None
+    skin = load_skin(a.skin) if a.skin else None
+    if skin and a.cpu_source == "host" and host_cpu_model:
+        donor_cpu = ((skin.get("cpu") or {}).get("model_name")
+                     or (skin.get("cpu") or {}).get("version") or "")
+        if donor_cpu and donor_cpu.strip() and donor_cpu.strip() not in host_cpu_model \
+                and host_cpu_model not in donor_cpu.strip():
+            print(f"gen-profile: WARNING: skin donor CPU {donor_cpu!r} differs from the host CPU "
+                  f"{host_cpu_model!r}. SMBIOS type 4 stays the host CPU (Strong-real); the board "
+                  f"identity may claim a machine that does not ship this CPU.", file=sys.stderr)
     env, args, summary, (mem_type, mem_form), tsc_pinned = gen(
         platform, a.kind, a.host_sensors, pmu=bool(a.pmu), tsc_pin=bool(a.tsc_pin),
         host_vendor=host_vendor, cpu_source=a.cpu_source,
         host_cpu_model=host_cpu_model, cpu_model=a.cpu_model, chipset_map=chipset_map,
-        cloak=bool(a.cloak))
+        cloak=bool(a.cloak), cpu_pm=bool(a.cpu_pm), skin=skin)
 
     import os
     os.makedirs(a.out, exist_ok=True)
@@ -621,13 +758,16 @@ def main():
     if a.vmid:
         summary["vmid"] = a.vmid
     with open(jsonp, "w") as f:
-        json.dump({"summary": summary, "env": env, "args": args}, f,
-                  indent=2, sort_keys=True)
+        # tools_version lets configvm detect a profile built by an older gen-profile and
+        # regenerate it, instead of silently reusing a stale profile.args after a tools update.
+        json.dump({"summary": summary, "env": env, "args": args,
+                   "tools_version": __version__}, f, indent=2, sort_keys=True)
         f.write("\n")
 
     print(f"Platform: {summary['platform']} ({summary['kind']}, {a.cpu_source})")
-    for key in ("host_vendor", "cpu", "board", "socket", "memory", "bios", "mac", "pmu", "tsc"):
-        print(f"  {key:8s}: {summary[key]}")
+    for key in ("host_vendor", "cpu", "skin", "acpi_oem", "system", "board", "socket",
+                "memory", "bios", "mac", "pmu", "tsc"):
+        print(f"  {key:9s}: {summary[key]}")
     print(f"\nwrote {envp}, {argp}, {confp} and {jsonp}")
     if tsc_pinned:
         print(

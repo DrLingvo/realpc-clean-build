@@ -72,7 +72,41 @@ if [ "$STRONG_PCI_IDS" = 1 ]; then
   S "s/^    0x1234,/    ${STDVGA_VENDOR},/" OvmfPkg/QemuVideoDxe/Driver.c
   S "s/^    0x1af4,/    ${VIRTIO_VENDOR},/" OvmfPkg/QemuVideoDxe/Driver.c
   S "s/^    0x15ad,/    ${VIRTIO_VENDOR},/" OvmfPkg/QemuVideoDxe/Driver.c
+else
+  # Default path: the QEMU build rebrands std-vga to a real ASPEED VGA (0x1a03:0x2000) in
+  # hw/display/vga-pci.c (unconditionally). OVMF's own UEFI video driver, QemuVideoDxe, binds by
+  # BOTH vendor AND device id (gQemuVideoCardList), so it must recognise the SAME rebranded ids --
+  # otherwise OVMF cannot drive the display and the UEFI boot screen stays blank ("Guest has not
+  # initialized display yet"); only Windows' class-bound Basic Display comes up later. Rebrand both
+  # std-vga card entries (VGA + secondary) to the ASPEED ids. Note the device id must change too:
+  # the STRONG path above only rewrites the vendor, which would not match our 0x2000 device.
+  S 's/^    0x1234,/    0x1a03,/g' OvmfPkg/QemuVideoDxe/Driver.c
+  S 's/^    0x1111,/    0x2000,/g' OvmfPkg/QemuVideoDxe/Driver.c
 fi
+
+# ---- SMBIOS over-read hardening (al-khaser qemu_firmware_SMBIOS / vmaware firmware) ----
+# Windows copies the SMBIOS structure table from EntryPointStructure->TableAddress up to the
+# reported table length (observed in-guest as 0xFFFE), far past the real ~1.7 KB of structures,
+# and al-khaser scans the whole blob for "QEMU". The bytes past the real table are leftover
+# firmware memory that happens to contain a stray "QEMU". SmbiosDxe allocates only
+# EFI_SIZE_TO_PAGES(TableLength) (~4 KB) for the table, so the over-read spills into adjacent
+# memory. Allocate the full 16-bit maximum (SMBIOS_TABLE_MAX_LENGTH, 64 KB) and zero it before
+# assembling, so any over-read within the reported length lands on zeros. The entry-point length
+# field is left unchanged, so structures and standards-compliant parsers are unaffected.
+SMB=MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.c
+S 's/EFI_SIZE_TO_PAGES (EntryPointStructure->TableLength)/EFI_SIZE_TO_PAGES (SMBIOS_TABLE_MAX_LENGTH)/g' "$SMB"
+S 's/EFI_SIZE_TO_PAGES (Smbios30EntryPointStructure->TableMaximumSize)/EFI_SIZE_TO_PAGES (SMBIOS_TABLE_MAX_LENGTH)/g' "$SMB"
+S 's#  ASSERT (EntryPointStructure->TableAddress != 0);#  ASSERT (EntryPointStructure->TableAddress != 0);\n  ZeroMem ((VOID *)(UINTN)EntryPointStructure->TableAddress, EFI_PAGES_TO_SIZE (mPreAllocatedPages));#' "$SMB"
+S 's#  ASSERT (Smbios30EntryPointStructure->TableAddress != 0);#  ASSERT (Smbios30EntryPointStructure->TableAddress != 0);\n  ZeroMem ((VOID *)(UINTN)Smbios30EntryPointStructure->TableAddress, EFI_PAGES_TO_SIZE (mPre64BitAllocatedPages));#' "$SMB"
+
+# ---- NVRAM hypervisor-signature (vmaware VM::NVRAM "hypervisor interception" -> NVRAM check) ----
+# StoreQemuBootOrder() in QemuBootOrderLib writes the firmware-resolved boot order into runtime
+# UEFI variables named "VMMBootOrder%04x" (BOOTSERVICE|RUNTIME, non-NV -- visible to the guest at
+# runtime, not persisted to the varstore). vmaware's nvram() enumerates all UEFI variables and
+# flags any whose NAME starts with "VMM" as a hypervisor signature -- so VMMBootOrder0000.. trip it.
+# Nothing inside edk2 reads these back by name, and Proxmox (no libvirt) does not consume them, so
+# renaming the variable to a non-"VMM" prefix is safe and purely cosmetic. Rename to the OVMF brand.
+S 's/L"VMMBootOrder%04x"/L"'${brand}'BootOrder%04x"/' OvmfPkg/Library/QemuBootOrderLib/QemuBootOrderLib.c
 
 [ "$FAILED" -eq 0 ] || { echo "edk2 anti-detection: some edits did not apply" >&2; exit 1; }
 echo "edk2 anti-detection: all edits applied"

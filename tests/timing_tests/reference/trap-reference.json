@@ -1,0 +1,24 @@
+{
+  "_comment": "Reference vectors for vmaware VM::TRAP ('hypervisor interception'), measured with trap-probe (delivered guest tool). The technique arms single-step (TF) over an emulated CPUID and places a DR0 hardware breakpoint on the next instruction; on a TF+DR0 collision Intel sets BOTH DR6.BS (bit14) and DR6.B0 (bit0). A hypervisor that mis-emulates the #DB after the emulated CPUID drops a bit, lands at the wrong RIP, or changes the hit count. This file is the bare-metal expectation (from Intel SDM Vol.3) and the current measured VM value; it is the target for the T3 kvm.ko DR6 fix.",
+  "technique": "VM::TRAP",
+  "source": "Intel SDM Vol.3 (debug exceptions: TF + breakpoint collision sets BS and Bn)",
+  "bare_metal_expected": {
+    "hit_count": 1,
+    "dr6": "0xffff4ff1",
+    "bs_bit14": 1,
+    "b0_bit0": 1,
+    "addr_match": true,
+    "flags": false
+  },
+  "measured_vm100": {
+    "release": "build-20261203-065702",
+    "measured": "2026-12-03",
+    "hit_count": 1,
+    "dr6": "0xffff4ff0",
+    "bs_bit14": 1,
+    "b0_bit0": 0,
+    "addr_match": true,
+    "flags": true,
+    "note": "BS set, B0 NOT set: KVM does not record the DR0 breakpoint match on the single-step over the emulated CPUID. hit_count and RIP are already correct. T3 target: set DR6.Bn for a RIP-matching enabled guest breakpoint on the single-step path, per-VM (cloak)."
+  }
+}

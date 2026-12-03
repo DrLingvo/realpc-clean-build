@@ -1,0 +1,26 @@
+{
+  "_comment": "Phase 0 empirical decomposition measured in guest VM 100 (Test-Win10) on release build-20261202-220203, BEFORE the full Phase 1 timing hardening (CPUID.15/16 passthrough, cpu-pm + pinning, guest QPC=TSC). Captured with timing-probe v1.0.0. Values are TSC-tick medians. This is provenance/regression baseline, not pass/fail thresholds (see thresholds.json).",
+  "probe_version": "1.0.0",
+  "release": "build-20261202-220203",
+  "measured": "2026-12-03",
+  "identity": {
+    "hv_present": 0,
+    "hv_vendor": "(none)",
+    "invariant_tsc": 1,
+    "base_mhz_cpuid16": 0,
+    "cpuid15_tsc_mhz": 0.0,
+    "tsc_wall_mhz": 1992.0,
+    "qpc_mhz": 10.0
+  },
+  "latency_ticks": {
+    "rdtsc_rdtsc": 12,
+    "rdtsc_rdtscp": 16,
+    "rdtsc_cpuid_rdtsc": 1333,
+    "qpc_call": 31
+  },
+  "derived": {
+    "cpuid_ref_ratio": 113.0,
+    "qpc_source": "TSC-backed"
+  },
+  "notes": "CPUID.15H/16H returned 0 here (pre-Phase-1); the real host reports 0x16 base=2000/max=4500/bus=100 and 0x15 num=166/den=2/crystal=0. Closed by the QEMU 0x15/0x16 passthrough patch. rdtsc_cpuid_rdtsc is the VMX CPUID-exit (irreducible)."
+}

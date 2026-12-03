@@ -66,6 +66,7 @@ python3 -I tests/fwcfg_dump.py /tmp/fw -- qemu-system-x86_64 -accel qtest \
   -object memory-backend-ram,id=qtest-ram,size=32768M,reserve=false \
   -smp "${qtest_identity[1]}" -display none -nodefaults -qtest stdio \
   "${vm_args[@]}" -device "e1000e,id=net0,mac=${qtest_identity[0]}"
+python3 -I tests/check_smbios.py /tmp/fw 32768 1
 
 echo "=== host sensor I/O registers"
 python3 -I tests/qtest_sensors.py -- qemu-system-x86_64 -accel qtest -machine q35 -m 1024 \

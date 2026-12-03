@@ -62,7 +62,7 @@ types = sorted(set(ty for ty, _, _ in tables))
 print("     SMBIOS types:", types)
 allstr = " | ".join(s for _, ss, _ in tables for s in ss)
 print("     SMBIOS strings:", allstr[:600])
-for want in (7, 17, 26, 27, 28, 39, 41):
+for want in (7, 8, 9, 11, 16, 17, 26, 27, 28, 39, 41):
     check(want in types, f"SMBIOS type {want} present")
 check(29 not in types, "SMBIOS has no synthetic electrical-current-probe type 29")
 check(sum(ty == 7 for ty, _, _ in tables) >= 4,
@@ -110,8 +110,13 @@ def table_string(strings, index):
     return strings[index - 1] if 0 < index <= len(strings) else ""
 
 
+arrays = [(ss, body) for ty, ss, body in tables if ty == 16 and len(body) >= 0x17]
 dimms = [(ss, body) for ty, ss, body in tables if ty == 17 and len(body) >= 0x1b]
-check(len(dimms) >= 2, "SMBIOS memory test contains at least two DIMM instances")
+check(len(dimms) == 1, "SMBIOS 32-GiB qtest contains the selected single DIMM instance")
+check(len(arrays) == 1, "SMBIOS contains exactly one physical memory array")
+if len(arrays) == 1:
+    check(struct.unpack_from("<H", arrays[0][1], 0x0d)[0] == len(dimms),
+          "SMBIOS type 16 device count equals the type 17 DIMM count")
 for label, offset in (("serial", 0x18), ("asset", 0x19), ("bank", 0x11)):
     identities = [table_string(ss, body[offset]) for ss, body in dimms]
     check(all(identities) and len(identities) == len(set(identities)),
@@ -137,7 +142,10 @@ for ss, body in type41:
 
 # ---------------------------------------------------------------- QEMU binary strings
 blob = open(qemu_bin, "rb").read()
-for bad in (b"QEMU HARDDISK", b"QEMU DVD-ROM", b"QEMU Virtual CPU", b"KVMKVMKVM\0",
+# KVMKVMKVM is intentionally NOT checked here any more: the KVM paravirt signature is no
+# longer stripped from the binary host-wide (that broke PV for normal Linux/macOS VMs). It is
+# hidden per-VM at runtime via -cpu kvm=off, so the binary legitimately still contains it.
+for bad in (b"QEMU HARDDISK", b"QEMU DVD-ROM", b"QEMU Virtual CPU",
             b"QEMU USB Tablet", b"aiiaicodo", b"114514", b"BOCHS ", b"BXPC"):
     check(bad not in blob, f"qemu-system-x86_64 contains no {bad!r}")
 # host-sensors is compiled in when the qemu build ran with HOST_SENSORS=1 (CI does this)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Deterministic, vendor-coherent ATA/SATA identity for one virtual disk."""
-__version__ = "1.2.0"  # bump on every change to this script
+__version__ = "1.3.0"  # bump on every change to this script
 import argparse
 import hashlib
 import hmac
@@ -103,8 +103,16 @@ def disk_identity(vmid, disk, size_bytes, allow_inexact=False):
 
 
 def qemu_properties(identity):
-    return (f"model={identity['model']},serial={identity['serial']},"
-            f"version={identity['firmware']},wwn={identity['wwn']}")
+    # One (property, value) per entry. QEMU's -set assigns a single property, so these must be
+    # emitted as separate -set args; folding them into one comma string lands the whole thing in
+    # `model` (the FriendlyName then reads "MODEL serial=..."). The firmware-revision property on
+    # ide-hd/ahci is `ver`, not `version`.
+    return [
+        ("model", identity["model"]),
+        ("serial", identity["serial"]),
+        ("ver", identity["firmware"]),
+        ("wwn", identity["wwn"]),
+    ]
 
 
 def main():

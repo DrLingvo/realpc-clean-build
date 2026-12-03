@@ -7,7 +7,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:?outdir}
 mkdir -p "$out"
-declare -A REV=( [ssdt]=20250404 [ssdt-battery]=20210930 )
+declare -A REV=( [ssdt]=20261130 [ssdt-battery]=20210930 )
 for t in ssdt ssdt-battery; do
   # iasl can return success after reporting ASL errors. Require an explicit successful compile.
   if ! iasl -p "$out/$t" "$here/$t.dsl" >"$out/$t.iasl.log" 2>&1 || \

@@ -7,7 +7,7 @@ import re
 import shlex
 import sys
 
-__version__ = "1.3.0"  # bump on every change to this script
+__version__ = "1.4.0"  # bump on every change to this script
 
 BAD_OUIS = {"52:54:00", "BC:24:11"}
 BAD_ARGS = ("virtio", "spice", "qemu-xhci", "pvpanic", "pcie-pci-bridge")
@@ -87,8 +87,14 @@ def lint(text, profile, require_files=True):
             "type 1 UUID differs from profile")
 
     cpu = next((args[i + 1] for i, token in enumerate(args[:-1]) if token == "-cpu"), "")
-    for option in ("host", "host-cache-info=on", "hypervisor=off", "vmware-cpuid-freq=false", "pmu=on"):
-        require(errors, option in cpu.split(","), f"CPU option {option} is missing")
+    cpu_opts = cpu.split(",")
+    for option in ("host", "host-cache-info=on", "hypervisor=off", "vmware-cpuid-freq=false",
+                   "pmu=on", "kvm=off", "kvm-pv-enforce-cpuid=on"):
+        require(errors, option in cpu_opts, f"CPU option {option} is missing")
+    # hypervisor=off clears the hypervisor-present bit, but without kvm=off the KVM paravirt
+    # leaf 0x40000000 is still advertised - a self-inconsistency that detectors flag.
+    require(errors, "hypervisor=off" not in cpu_opts or "kvm=off" in cpu_opts,
+            "hypervisor=off requires kvm=off (otherwise the KVM CPUID leaf is still present)")
     for marker in BAD_ARGS:
         require(errors, marker not in args_line.lower(), f"forbidden virtual device marker: {marker}")
 
@@ -104,10 +110,12 @@ def lint(text, profile, require_files=True):
     disks = sorted(key for key in current if re.fullmatch(r"(?:sata|scsi|virtio)\d+", key))
     for key in disks:
         require(errors, key.startswith("sata"), f"disk {key} is not SATA")
-        prop = next((args[i + 1] for i, token in enumerate(args[:-1])
-                     if token == "-set" and args[i + 1].startswith("device." + key + ".")), "")
-        for field in ("model=", "serial=", "version=", "wwn="):
-            require(errors, field in prop, f"{key} ATA identity lacks {field}")
+        # Each ATA property is now its own -set (device.KEY.model=, .serial=, .ver=, .wwn=).
+        props = [args[i + 1] for i, token in enumerate(args[:-1])
+                 if token == "-set" and args[i + 1].startswith("device." + key + ".")]
+        for field in ("model=", "serial=", "ver=", "wwn="):
+            require(errors, any(("." + field) in p for p in props),
+                    f"{key} ATA identity lacks {field}")
     try:
         memory = int(current["memory"])
         require(errors, choose_dimm_mb(memory) is not None,

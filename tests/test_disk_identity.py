@@ -26,9 +26,13 @@ class DiskIdentityTest(unittest.TestCase):
 
     def test_qemu_properties_cover_all_ata_identity_fields(self):
         identity = MODULE.disk_identity("100", "sata0", 976773168 * 512)
-        args = MODULE.qemu_properties(identity)
-        for key in ("model", "serial", "version", "wwn"):
-            self.assertIn(f"{key}={identity[key] if key != 'version' else identity['firmware']}", args)
+        props = dict(MODULE.qemu_properties(identity))
+        self.assertEqual(props["model"], identity["model"])
+        self.assertEqual(props["serial"], identity["serial"])
+        # QEMU's ide-hd firmware-revision property is `ver`, not `version`.
+        self.assertEqual(props["ver"], identity["firmware"])
+        self.assertEqual(props["wwn"], identity["wwn"])
+        self.assertNotIn("version", props)
 
     def test_unknown_capacity_fails_closed(self):
         with self.assertRaises(ValueError):

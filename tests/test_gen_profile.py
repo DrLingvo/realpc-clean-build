@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
+import shlex
 import importlib.util
+import io
 import json
 import os
 import random
@@ -8,6 +10,7 @@ import sys
 import tempfile
 import unittest
 import uuid
+from contextlib import redirect_stdout
 from unittest import mock
 from pathlib import Path
 
@@ -86,6 +89,10 @@ Processor Information
                 self.assertRegex(args, r'-smbios type=4,[^\n]*manufacturer=')
                 self.assertIn('version="Exact Host CPU"', args)
                 self.assertIn("pmu=on", args)
+                self.assertIn("invtsc", args)  # invariant TSC (real CPUs have it)
+                # advertise S3/S4 so GetPwrCapabilities reports sleep states
+                self.assertIn("-global ICH9-LPC.disable_s3=0", args)
+                self.assertIn("-global ICH9-LPC.disable_s4=0", args)
 
     def test_smbios_identity_is_board_and_chassis_coherent(self):
         _, args, summary, _, _ = MODULE.gen(
@@ -103,6 +110,26 @@ Processor Information
         self.assertEqual(summary["memory_module_mb"], 16384)
         self.assertIn("uefi=on", args)
 
+    def test_native_type11_uses_board_coherent_oem_strings(self):
+        _, args, _, _, _ = MODULE.gen(
+            "intel_desktop_lga1200", "neutral", 0, host_vendor="intel",
+            host_cpu_model="Intel Host CPU")
+        vendor = re.search(r'-smbios type=2,manufacturer="([^"]+)"', args).group(1)
+        model = re.search(r'-smbios type=2,.*?product="([^"]+)"', args).group(1)
+        expected = f'-smbios type=11,value="{vendor}",value="Board: {model}"'
+        self.assertIn(expected, args)
+        for marker in ("QEMU", "BOCHS", "BXPC", "SeaBIOS", "EDK", "OVMF"):
+            self.assertNotIn(marker, expected)
+
+    def test_startup_prints_script_version(self):
+        output = io.StringIO()
+        with mock.patch.object(sys, "argv", ["gen-profile.py", "--list"]), \
+                redirect_stdout(output):
+            MODULE.main()
+        self.assertEqual(MODULE.__version__, "1.6.1")
+        self.assertEqual(output.getvalue().splitlines()[0],
+                         "gen-profile.py version 1.6.1")
+
     def test_smbios_commas_are_escaped_for_qemu_option_parser(self):
         _, args, _, _, _ = MODULE.gen(
             "intel_desktop_lga1200", "neutral", 0, host_vendor="intel",
@@ -111,6 +138,52 @@ Processor Information
         self.assertIn('manufacturer="Micro-Star International Co.,, Ltd."', args)
         self.assertIn('version="Intel Host CPU,, Unlocked"', args)
         self.assertEqual(MODULE.qemu_opt("a,b"), "a,,b")
+
+    def test_acpi_pci_hotplug_is_left_on(self):
+        # Proxmox q35 attaches the NIC to a hotplug-capable pcie-root-port;
+        # acpi-pci-hotplug-with-bridge-support=off makes the guest lose the NIC.
+        # Must never be emitted (regression guard for the e1000e drop).
+        _, args, _, _, _ = MODULE.gen(
+            "intel_desktop_lga1200", "neutral", 0, host_vendor="intel",
+            host_cpu_model="Intel Host CPU")
+        self.assertNotIn("acpi-pci-hotplug-with-bridge-support=off", args)
+
+    def test_skin_applies_donor_identity_and_per_vm_oem(self):
+        skin = {
+            "host": "dell-optiplex-5080",
+            "cpu": {"model_name": "Intel(R) Core(TM) i7-10700T CPU @ 2.00GHz"},
+            "smbios": {
+                "bios": {"vendor": "Dell Inc.", "version": "1.19.1",
+                         "date": "05/10/2023", "release": "1.19"},
+                "system": {"manufacturer": "Dell Inc.", "product": "OptiPlex 5080",
+                           "family": "OptiPlex", "sku": "09A6"},
+                "baseboard": {"manufacturer": "Dell Inc.", "product": "0D9JG3"},
+                "chassis": {"manufacturer": "Dell Inc.", "type": 3},
+            },
+            "acpi_oem": {"id": "DELL  ", "table_id": "CBX3    ", "creator": "INTL"},
+            "pci_subsystem": {"vendor": "0x1028", "device": "0x09a6"},
+        }
+        env, args, summary, _, _ = MODULE.gen(
+            "intel_desktop_lga1200", "neutral", 1, host_vendor="intel",
+            host_cpu_model="Intel(R) Core(TM) i7-10700T CPU @ 2.00GHz", skin=skin)
+        # Donor identity on system/baseboard/chassis, kept distinct.
+        self.assertIn('type=1,manufacturer="Dell Inc.",product="OptiPlex 5080"', args)
+        self.assertIn('sku="09A6"', args)
+        self.assertIn('family="OptiPlex"', args)
+        self.assertIn('type=2,manufacturer="Dell Inc.",product="0D9JG3"', args)
+        self.assertIn('type=0,vendor="Dell Inc.",version="1.19.1"', args)
+        # Per-VM ACPI OEM as exact space-padded bytes, single-quoted so spaces survive.
+        self.assertIn("-machine 'vmport=off,x-oem-id=DELL  ,x-oem-table-id=CBX3    '", args)
+        machine_val = shlex.split(args)[shlex.split(args).index("-machine") + 1]
+        opts = dict(o.split("=", 1) for o in machine_val.split(",") if "=" in o)
+        self.assertEqual(opts["x-oem-id"], "DELL  ")
+        self.assertEqual(opts["x-oem-table-id"], "CBX3    ")
+        # Strong-real: SMBIOS type 4 stays the real host CPU, never the skin's claim.
+        self.assertIn('version="Intel(R) Core(TM) i7-10700T CPU @ 2.00GHz"', args)
+        self.assertEqual(summary["cpu"], "Intel(R) Core(TM) i7-10700T CPU @ 2.00GHz")
+        # Skin subsystem recorded for a STRONG_SUBSYS_IDS rebuild.
+        self.assertEqual(env["SUBSYS_VENDOR_HEX"], "0x1028")
+        self.assertEqual(env["SUBSYS_DEVICE_HEX"], "0x09a6")
 
     def test_real_mode_never_accepts_an_arbitrary_sku(self):
         with self.assertRaises(ValueError):
@@ -174,6 +247,8 @@ class SocketInferenceTest(unittest.TestCase):
             data = json.loads((Path(out) / "profile.json").read_text())
             self.assertEqual(data["summary"]["socket"], "LGA1200")
             self.assertEqual(data["summary"]["platform"], "intel_desktop_lga1200")
+            # configvm reads tools_version to decide whether to regenerate a stale profile.
+            self.assertEqual(data["tools_version"], MODULE.__version__)
 
     def test_explicit_socket_is_never_overridden_by_cpu(self):
         """--socket wins even if the CPU map would infer a different socket."""

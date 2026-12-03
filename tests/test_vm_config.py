@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 import importlib.util
+import io
 import json
 import shlex
+import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+# render() writes SMBIOS type 20 bins into acpi_dir, so tests need a real writable directory.
+ACPI = tempfile.mkdtemp()
 
 
 def load(name, path):
@@ -47,7 +53,7 @@ args: snapshot-must-not-change
 
     def test_hygiene_sata_mac_and_snapshot_preservation(self):
         generated = profile()
-        result = VM.render(self.config, generated, self.sizes, "/root/realpc", "")
+        result = VM.render(self.config, generated, self.sizes, ACPI, "")
         self.assertIn("net0: e1000e=" + generated["summary"]["mac"] + ",bridge=vmbr0", result)
         self.assertIn("sata0: local:100/vm-100-disk-0.qcow2", result)
         self.assertNotIn("virtio0:", result)
@@ -56,18 +62,26 @@ args: snapshot-must-not-change
             self.assertIn(setting, result)
         args = shlex.split(next(line[6:] for line in result.splitlines()
                                 if line.startswith("args: ")))
-        disk_set = args[args.index("-set") + 1]
+        disk_sets = [args[i + 1] for i, a in enumerate(args)
+                     if a == "-set" and args[i + 1].startswith("device.sata0.")]
         expected = VM.DISK.disk_identity("100", "sata0", 500107862016)
         self.assertEqual(expected["bytes"], 500107862016)
-        self.assertTrue(disk_set.startswith(
-            f"device.sata0.model={expected['model']},serial="))
-        self.assertIn(f",version={expected['firmware']},wwn=0x", disk_set)
+        # Each ATA property is its own -set; the model must not carry serial/ver/wwn.
+        self.assertIn(f"device.sata0.model={expected['model']}", disk_sets)
+        self.assertIn(f"device.sata0.serial={expected['serial']}", disk_sets)
+        self.assertIn(f"device.sata0.ver={expected['firmware']}", disk_sets)
+        self.assertTrue(any(s.startswith("device.sata0.wwn=0x") for s in disk_sets))
         self.assertIn("[snapshot]\nargs: snapshot-must-not-change\n", result)
         self.assertIn('version="' + HOST_CPU + '"', result)
         topology = generated["summary"]["topology"]
         self.assertIn(f"sockets: {topology['sockets']}", result)
         self.assertIn(f"cores: {topology['cores']}", result)
         self.assertNotIn("\nthreads:", result)  # not a valid Proxmox key
+        # The host SMT topology is presented via an -smp in args (QEMU takes the last -smp),
+        # so the guest's logical CPU count and SMBIOS type 4 match the real host CPU.
+        total = topology["sockets"] * topology["cores"] * topology["threads"]
+        self.assertIn(f"-smp {total},sockets={topology['sockets']},"
+                      f"cores={topology['cores']},threads={topology['threads']},maxcpus={total}", result)
         self.assertIn("host-cache-info=on", result)
         self.assertIn("vmware-cpuid-freq=false", result)
         self.assertIn("smbios1: uuid=" + generated["summary"]["uuid"], result)
@@ -79,7 +93,7 @@ args: snapshot-must-not-change
         # must be accepted and overwritten with the coherent MAC, not rejected.
         generated = profile()
         config = self.config.replace("02:F0:5D:01:02:03", "BC:24:11:7A:59:25")
-        result = VM.render(config, generated, self.sizes, "/root/realpc", "")
+        result = VM.render(config, generated, self.sizes, ACPI, "")
         self.assertIn("net0: e1000e=" + generated["summary"]["mac"] + ",bridge=vmbr0",
                       result)
         self.assertNotIn("BC:24:11:7A:59:25", result)
@@ -90,11 +104,11 @@ args: snapshot-must-not-change
             config = self.config.replace(
                 "[snapshot]", f"net1: e1000e={oui},bridge=vmbr1\n[snapshot]")
             with self.subTest(oui=oui), self.assertRaises(ValueError):
-                VM.render(config, profile(), self.sizes, "/acpi")
+                VM.render(config, profile(), self.sizes, ACPI)
 
     def test_vgpu_vga_and_hostpci_are_preserved(self):
         config = self.config + "hostpci0: 00:02.0\nvga: none\n"
-        result = VM.render(config, profile(), self.sizes, "/acpi",
+        result = VM.render(config, profile(), self.sizes, ACPI,
                            "-set device.hostpci0.addr=02.0")
         self.assertIn("hostpci0: 00:02.0", result)
         self.assertIn("vga: none", result)
@@ -104,29 +118,29 @@ args: snapshot-must-not-change
         bad = profile()
         bad["summary"]["cpu_source"] = "model"
         with self.assertRaises(ValueError):
-            VM.render(self.config, bad, self.sizes, "/acpi")
+            VM.render(self.config, bad, self.sizes, ACPI)
         with self.assertRaises(ValueError):
-            VM.render(self.config, profile(), self.sizes, "/acpi", "-device pvpanic")
+            VM.render(self.config, profile(), self.sizes, ACPI, "-device pvpanic")
         missing_topology = profile()
         missing_topology["summary"].pop("topology")
         with self.assertRaises(ValueError):
-            VM.render(self.config, missing_topology, self.sizes, "/acpi")
+            VM.render(self.config, missing_topology, self.sizes, ACPI)
 
     def test_unknown_disk_size_fails_closed(self):
         with self.assertRaises(ValueError):
-            VM.render(self.config, profile(), {}, "/acpi")
+            VM.render(self.config, profile(), {}, ACPI)
 
     def test_memory_must_be_whole_real_dimms(self):
         # Memory that cannot be whole realistic DIMMs fails closed.
         for bad in ("1500", "9216"):  # not a 1 GiB multiple; 9 GiB needs >8 identical DIMMs
             with self.subTest(memory=bad), self.assertRaises(ValueError):
                 VM.render(self.config.replace("memory: 16384", f"memory: {bad}"),
-                          profile(), self.sizes, "/acpi")
+                          profile(), self.sizes, ACPI)
         # Standard amounts that are not 16 GiB multiples now succeed.
         for good in ("8192", "4096", "32768"):
             with self.subTest(memory=good):
                 VM.render(self.config.replace("memory: 16384", f"memory: {good}"),
-                          profile(), self.sizes, "/acpi")
+                          profile(), self.sizes, ACPI)
 
     def test_dimm_size_divides_memory(self):
         self.assertEqual(VM.choose_dimm_mb(8192), 8192)
@@ -134,6 +148,59 @@ args: snapshot-must-not-change
         self.assertEqual(VM.choose_dimm_mb(65536), 32768)  # 2x32 GiB
         self.assertIsNone(VM.choose_dimm_mb(1500))
         self.assertIsNone(VM.choose_dimm_mb(0))
+
+    def test_selected_dimm_size_is_passed_to_qemu(self):
+        for memory, module in ((8192, 8192), (16384, 16384),
+                               (32768, 32768), (65536, 32768)):
+            with self.subTest(memory=memory):
+                result = VM.render(self.config.replace("memory: 16384", f"memory: {memory}"),
+                                   profile(), self.sizes, ACPI)
+                args = shlex.split(next(line[6:] for line in result.splitlines()
+                                        if line.startswith("args: ")))
+                type17 = [arg for arg in args if arg.startswith("type=17,")]
+                self.assertEqual(len(type17), 1)
+                self.assertIn(f"size={module},", type17[0] + ",")
+
+    def test_type20_memory_mapped_addresses_injected_per_dimm(self):
+        import struct
+        for memory in (8192, 16384, 65536):
+            with self.subTest(memory=memory):
+                result = VM.render(self.config.replace("memory: 16384", f"memory: {memory}"),
+                                   profile(), self.sizes, ACPI)
+                args = shlex.split(next(line[6:] for line in result.splitlines()
+                                        if line.startswith("args: ")))
+                bins = sorted(a[len("file="):] for a in args
+                              if a.startswith("file=") and "smbios20-" in a)
+                self.assertEqual(len(bins), memory // VM.choose_dimm_mb(memory))
+                for i, path in enumerate(bins):
+                    data = Path(path).read_bytes()
+                    kind, length, handle, _, _, dev, arr = struct.unpack_from("<BBHIIHH", data, 0)
+                    self.assertEqual((kind, length, handle, dev, arr),
+                                     (20, 0x13, 0x1400 + i, 0x1100 + i, 0x1300))
+                    self.assertEqual(data[-2:], b"\x00\x00")
+
+    def test_type17_template_is_required_exactly_once(self):
+        for suffix in ("", " -smbios type=17,loc_pfx=DIMM"):
+            with self.subTest(suffix=suffix):
+                generated = profile()
+                if suffix:
+                    generated["args"] += suffix
+                else:
+                    generated["args"] = generated["args"].replace(
+                        "-smbios type=17,", "-smbios type=99,")
+                with self.assertRaisesRegex(ValueError, "exactly one SMBIOS type 17"):
+                    VM.render(self.config, generated, self.sizes, ACPI)
+
+    def test_startup_prints_script_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "vm.conf"
+            config.write_text("")
+            output = io.StringIO()
+            argv = ["vm-config.py", "--config", str(config), "--resize-up"]
+            with mock.patch.object(sys, "argv", argv), redirect_stdout(output):
+                VM.main_cli()
+        self.assertEqual(VM.__version__, "1.9.0")
+        self.assertEqual(output.getvalue().splitlines()[0], "vm-config.py version 1.9.0")
 
     def test_cdrom_is_preserved_without_a_disk_size_query(self):
         for cdrom in ("none,media=cdrom", "local:iso/windows.iso,media=cdrom"):
@@ -144,7 +211,7 @@ args: snapshot-must-not-change
                     sizes = VM.collect_sizes(main)
                 self.assertEqual(sizes, self.sizes)
                 query.assert_called_once_with("local:100/vm-100-disk-0.qcow2")
-                result = VM.render(config, profile(), sizes, "/acpi")
+                result = VM.render(config, profile(), sizes, ACPI)
                 self.assertIn(f"sata1: {cdrom}\n", result)
                 self.assertNotIn("device.sata1.", result)
 
@@ -195,14 +262,15 @@ args: snapshot-must-not-change
         gen = profile()
         sizes = {"virtio0": 137438953472}  # 128 GiB, not an exact real SKU
         with self.assertRaises(ValueError):
-            VM.render(self.config, gen, sizes, "/acpi", "")
-        result = VM.render(self.config, gen, sizes, "/acpi", "", allow_inexact=True)
+            VM.render(self.config, gen, sizes, ACPI, "")
+        result = VM.render(self.config, gen, sizes, ACPI, "", allow_inexact=True)
         args = shlex.split(next(line[6:] for line in result.splitlines()
                                 if line.startswith("args: ")))
-        disk_set = args[args.index("-set") + 1]
-        self.assertTrue(disk_set.startswith("device.sata0.model="))
-        for field in ("model=", "serial=", "version=", "wwn="):
-            self.assertIn(field, disk_set)
+        disk_sets = [args[i + 1] for i, a in enumerate(args)
+                     if a == "-set" and args[i + 1].startswith("device.sata0.")]
+        for prop in ("model", "serial", "ver", "wwn"):
+            self.assertTrue(any(s.startswith(f"device.sata0.{prop}=") for s in disk_sets),
+                            f"missing -set for device.sata0.{prop}")
 
 
 class DiskResizeTest(unittest.TestCase):

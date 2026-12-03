@@ -63,6 +63,46 @@ def battery_record(battery):
     return formatted + "\0".join(strings).encode("ascii") + b"\0\0"
 
 
+# Handle bases QEMU assigns to the tables it builds itself (hw/smbios/smbios.c):
+# type 17 memory devices at 0x1100+instance, the type 16/19 memory array at 0x1000/0x1300.
+# QEMU does not emit type 20 (Memory Device Mapped Address), so Windows leaves
+# Win32_MemoryDevice empty and al-khaser flags it. We inject one type 20 per modeled DIMM
+# via -smbios file=, pointing at QEMU's own type 17 and type 19 handles. Our type 20 handles
+# live at 0x1400+ (free between the type 19 range and the type 26 sensor range at 0x1A00).
+T17_BASE, T19_HANDLE, T20_BASE = 0x1100, 0x1300, 0x1400
+
+
+def memory_mapped_record(instance, start_kb, end_kb):
+    """SMBIOS type 20 (Memory Device Mapped Address), 2.1 form, 19-byte formatted area, no
+    strings. Maps one type 17 memory device onto a physical address range of the type 19 array."""
+    if not 0 <= start_kb <= end_kb <= 0xFFFFFFFE:
+        raise ValueError("type 20 address range is not a 32-bit KiB span")
+    formatted = struct.pack(
+        "<BBHIIHHBBB",
+        20, 0x13, T20_BASE + instance,
+        start_kb, end_kb,
+        T17_BASE + instance,  # memory device handle (QEMU type 17 for this DIMM)
+        T19_HANDLE,           # memory array mapped address handle (QEMU type 19)
+        1, 0, 0,              # partition row position (1), interleave position, data depth
+    )
+    return formatted + b"\0\0"
+
+
+def write_memory_mapped_records(directory, dimm_count, module_mb):
+    """Write one type 20 record per DIMM, laid out as contiguous KiB ranges. Returns the paths."""
+    if dimm_count < 1 or module_mb < 1:
+        raise ValueError("need at least one DIMM of a positive size for type 20 records")
+    module_kb = module_mb * 1024
+    paths = []
+    for instance in range(dimm_count):
+        start_kb = instance * module_kb
+        end_kb = start_kb + module_kb - 1
+        path = Path(directory) / f"smbios20-{instance}.bin"
+        path.write_bytes(memory_mapped_record(instance, start_kb, end_kb))
+        paths.append(str(path))
+    return paths
+
+
 def write_chassis_record(profile, directory):
     summary = profile["summary"]
     chassis = int(summary["chassis_type"])

@@ -40,8 +40,19 @@ CFG_ALLOW_FOREIGN_PKG=1                   # 1: replace a foreign custom pve-qemu
                                           #    0: refuse unless the exact package can be backed up
 CFG_HOST_SENSORS=1                        # configvm: 1 = expose host thermal/RAPL sensors; 0 = off
 CFG_PMU=1                                 # configvm: 1 = expose the vPMU; 0 = off
-CFG_CLOAK=1                               # configvm: 1 = mark this VM for the patched kvm.ko
-                                          #   (per-VM anti-detect); 0 = leave it a normal guest
+CFG_CLOAK=0                               # configvm: 1 = mark this VM for the patched kvm.ko (cloak); 0 = off.
+                                          # Default 0: opt-in per-VM anti-detect. The --cloak flag sets 1.
+                                          #   Needs the kvm.ko installed (strong mode); 0 = normal guest.
+CFG_SKIN=""                               # configvm: apply a hardware skin. A skins/ name (e.g.
+                                          # dell-optiplex-5080) resolved in the VM tools, or a path to a
+                                          # realpc-skin-collect.py JSON. Empty = random/platform profile.
+CFG_CPU_PM=0                              # configvm: 1 = -overcommit cpu-pm=on (native MWAIT/HLT + APERF/MPERF).
+                                          # Default 0: enabled automatically when --affinity pins the VM
+                                          #   (cpu-pm needs 1:1 pinning; unpinned it can idle other VMs' cores).
+CFG_AFFINITY=""                           # configvm: host CPU list to pin the VM to, e.g. "0-7,8-15" (one
+                                          #   socket). Sets Proxmox 'affinity' and turns cpu-pm=on on. Empty = no pin.
+CFG_HUGEPAGES=""                          # configvm: back VM memory with hugepages: 2 (2M), 1024 (1G) or any.
+                                          #   Host must have them reserved (vm.nr_hugepages) or the VM won't start.
 
 CFG_AML=(ssdt.aml)                        # WSMT comes from the patched OVMF firmware, not injected
 CFG_KERNEL_ASSET="realpc-kernel-tools.tar.gz"
@@ -54,7 +65,7 @@ CFG_SOURCE_ASSET="SOURCE-COMMIT"
 
 set -uo pipefail
 
-SCRIPT_VERSION="1.9.0"  # shown at startup; bump on every change to this script
+SCRIPT_VERSION="1.13.0"  # shown at startup; bump on every change to this script
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SELF_NAME%.*}"
@@ -63,7 +74,8 @@ REPO="$CFG_REPO"; MODE="$CFG_MODE"; RELEASE="$CFG_RELEASE"; WORKDIR="$CFG_WORKDI
 DOWNLOAD="$CFG_DOWNLOAD"; LOG="$CFG_LOG"; LOGFILE="$CFG_LOGFILE"; VMID="$CFG_VMID"
 YES="$CFG_YES"; CPU_MODEL=""; HOST_SOCKET=""; KSRC="$CFG_KSRC"; KVM_BUILD="$CFG_KVM_BUILD"
 SKIP_DISK_SIZE="$CFG_SKIP_DISK_SIZE"; ALLOW_FOREIGN_PKG="$CFG_ALLOW_FOREIGN_PKG"
-HOST_SENSORS="$CFG_HOST_SENSORS"; PMU_ON="$CFG_PMU"; CLOAK="$CFG_CLOAK"
+HOST_SENSORS="$CFG_HOST_SENSORS"; PMU_ON="$CFG_PMU"; CLOAK="$CFG_CLOAK"; CPU_PM="$CFG_CPU_PM"; SKIN="$CFG_SKIN"
+AFFINITY="$CFG_AFFINITY"; HUGEPAGES="$CFG_HUGEPAGES"
 
 usage(){
   cat <<'EOF'
@@ -80,6 +92,13 @@ Options:
   --vmid N          VM ID for configvm
   --socket NAME     Physical host socket override for configvm (for OEM DMI strings)
   --cpu-model NAME  Override the CPU model written by configvm
+  --cloak           configvm: mark this VM for the patched kvm.ko (per-VM anti-detect; needs
+                    strong mode). Closes KVM/hypervisor interception on this VM only.
+  --skin NAME|PATH  configvm: apply a hardware skin. A skins/ name (e.g. dell-optiplex-5080)
+                    or a path to a realpc-skin-collect.py JSON. Sets SMBIOS + ACPI OEM per VM.
+  --affinity LIST   configvm: pin the VM to host CPUs (e.g. "0-7,8-15", one socket) and enable
+                    cpu-pm=on (native MWAIT/HLT + APERF/MPERF). Without it cpu-pm stays off.
+  --hugepages V     configvm: back VM memory with hugepages (2 | 1024 | any); host must reserve them.
   --skip-disk-size  configvm: skip exact real-SSD disk sizing (TESTING; capacity stays a
                     round VM-tell). Lets configvm finish on block storage (LVM-thin).
   --kvm-prebuilt    Use the release kvm.ko for the exact running kernel (default)
@@ -116,11 +135,16 @@ while [[ $# -gt 0 ]]; do
     --vmid) VMID="${2:?missing value for --vmid}"; shift 2 ;;
     --socket) HOST_SOCKET="${2:?missing value for --socket}"; shift 2 ;;
     --cpu-model) CPU_MODEL="${2:?missing value for --cpu-model}"; shift 2 ;;
+    --cloak) CLOAK=1; shift ;;
+    --skin) SKIN="${2:?missing value for --skin}"; shift 2 ;;
     --kvm-prebuilt) KVM_BUILD=0; shift ;;
     --kvm-build) KVM_BUILD=1; shift ;;
     --ksrc) KSRC="${2:?missing value for --ksrc}"; KVM_BUILD=1; shift 2 ;;
     --yes|-y) YES=1; shift ;;
     --skip-disk-size) SKIP_DISK_SIZE=1; shift ;;
+    --cpu-pm) CPU_PM=1; shift ;;
+    --affinity) AFFINITY="${2:?missing value for --affinity}"; shift 2 ;;
+    --hugepages) HUGEPAGES="${2:?missing value for --hugepages}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -851,6 +875,38 @@ install_selected_module(){
 }
 
 # CHECK
+# T4 cloak self-test (host side). A VM is actually cloaked only when BOTH hold: the on-disk kvm.ko
+# carries the realpc patch, AND that VM's generated args set the realpc-cloak marker. A mismatch
+# (VM marked but module stock, or module patched but VM not marked) is a silent "anti-detection is
+# off" footgun, so report it loudly. The in-guest CPUID surface is confirmed separately by
+# cloak-selftest.exe run inside the VM.
+vm_cloak_marked(){ # $1 = vmid; returns 0 when that VM's args request the cloak
+  local vmid="$1" pargs="$WORKDIR/profiles/$vmid/profile.args"
+  { [[ -f "$pargs" ]] && grep -q 'realpc-cloak=on' "$pargs"; } && return 0
+  qm config "$vmid" 2>/dev/null | grep -q 'realpc-cloak=on' && return 0
+  return 1
+}
+cloak_report(){
+  local mod_ok=0; mod_is_ours && mod_ok=1
+  if [[ -n "$VMID" ]]; then
+    if vm_cloak_marked "$VMID"; then
+      if [[ "$mod_ok" == 1 ]]; then
+        ok "Cloak: VM $VMID is marked (realpc-cloak=on) and the on-disk kvm.ko honors it"
+        info "Confirm in-guest: run cloak-selftest.exe inside VM $VMID"
+      else
+        err "Cloak: VM $VMID is marked realpc-cloak=on but the on-disk kvm.ko is stock -- anti-detection is OFF for this VM. Install the open module: --mode strong"
+      fi
+    else
+      echo "Cloak:        VM $VMID is not marked for cloak (stock KVM for this guest)"
+      [[ "$mod_ok" == 1 ]] && info "Enable it with: --mode configvm --vmid $VMID --cloak"
+    fi
+  elif [[ "$mod_ok" == 1 ]]; then
+    echo "Cloak:        on-disk kvm.ko can cloak; pass --vmid N to check a specific VM"
+  else
+    echo "Cloak:        on-disk kvm.ko is stock (no per-VM cloak until --mode strong)"
+  fi
+}
+
 do_check(){
   echo "--- Status ------------------------------------------------"
   command -v pveversion >/dev/null && echo "PVE:          $(pveversion|head -1)" || warn "pveversion not found; is this a Proxmox node?"
@@ -873,6 +929,7 @@ do_check(){
   [[ -d /sys/module/kvm ]] && echo "KVM:          module loaded" || echo "KVM:          module not loaded"
   local run; run="$(qm list 2>/dev/null|awk '$3=="running"{print $1}'|tr '\n' ' ')"
   [[ -n "$run" ]] && warn "Running VMs: $run"
+  cloak_report
   echo "-----------------------------------------------------------"
 }
 
@@ -953,15 +1010,34 @@ generate_host_profile(){
   local tools_dir=$1 profile_dir=$2 id=$3
   local socket_opts=()
   [[ -n "$HOST_SOCKET" ]] && socket_opts=(--socket "$HOST_SOCKET")
+  local skin_opts=()
+  if [[ -n "$SKIN" ]]; then
+    local skin_path="$SKIN"
+    # Resolve a bare skins/ name (e.g. dell-optiplex-5080) against the shipped VM tools; else
+    # treat $SKIN as a path to a realpc-skin-collect.py JSON.
+    if [[ ! -f "$skin_path" ]]; then
+      if [[ -f "$tools_dir/skins/$SKIN.json" ]]; then skin_path="$tools_dir/skins/$SKIN.json"
+      elif [[ -f "$tools_dir/skins/$SKIN" ]]; then skin_path="$tools_dir/skins/$SKIN"
+      else die "Skin not found: '$SKIN' (no such file, and no skins/$SKIN.json in the VM tools)"; fi
+    fi
+    skin_opts=(--skin "$skin_path")
+  fi
   python3 "$tools_dir/gen-profile.py" --cpu-source host --host-vendor "$(cpu_vendor)" \
     --vmid "$id" --seed "$id" --out "$profile_dir" \
-    --host-sensors "$HOST_SENSORS" --pmu "$PMU_ON" --cloak "$CLOAK" "${socket_opts[@]}" >/dev/null
+    --host-sensors "$HOST_SENSORS" --pmu "$PMU_ON" --cloak "$CLOAK" --cpu-pm "$CPU_PM" \
+    "${socket_opts[@]}" "${skin_opts[@]}" >/dev/null
 }
 
 # CONFIGVM: a separate explicit operation; update never calls this function.
 configvm(){ need_root
   [[ -n "$VMID" ]] || die "Specify --vmid N"
   local conf="$PVE_QEMU_DIR/${VMID}.conf"; [[ -f "$conf" ]] || die "Missing $conf (create the VM first)"
+  # cpu-pm (native MWAIT/HLT + APERF/MPERF) is only safe with 1:1 pinning, so couple it to
+  # --affinity: pinning the VM turns cpu-pm on; without a pin we leave it off.
+  if [[ -n "$AFFINITY" ]]; then CPU_PM=1
+  elif [[ "$CPU_PM" == 1 ]]; then
+    warn "cpu-pm requested without --affinity; leaving it off (cpu-pm needs 1:1 pinning)."; CPU_PM=0
+  fi
   local a
   for a in "${CFG_AML[@]}"; do [[ -f "$WORKDIR/$a" ]] || die "Missing $WORKDIR/$a; run normal/strong/update first"; done
   verify_assets "$WORKDIR" "$CFG_VM_TOOLS_ASSET" "${CFG_AML[@]}" || die "VM tools or ACPI files failed SHA-256 verification"
@@ -980,7 +1056,36 @@ configvm(){ need_root
   rm -rf "$tools_dir"; mkdir -p "$tools_dir" "$profile_dir"
   tar --no-same-owner -xzf "$WORKDIR/$CFG_VM_TOOLS_ASSET" -C "$tools_dir" \
     || die "Could not unpack verified VM tools"
-  if [[ ! -f "$profile_dir/profile.json" ]]; then
+  # Regenerate the saved profile when it is missing or was produced by an older gen-profile.
+  # Reusing a stale profile.args silently drops new per-VM tells after a tools update.
+  local want_ver have_ver=""
+  want_ver=$(python3 -I - "$tools_dir/gen-profile.py" <<'PY'
+import re, sys
+m = re.search(r'__version__\s*=\s*"([^"]+)"', open(sys.argv[1], encoding="utf-8").read())
+print(m.group(1) if m else "")
+PY
+)
+  if [[ -f "$profile_dir/profile.json" ]]; then
+    have_ver=$(python3 -I - "$profile_dir/profile.json" <<'PY'
+import json, sys
+try:
+    print(json.load(open(sys.argv[1], encoding="utf-8")).get("tools_version", ""))
+except Exception:
+    print("")
+PY
+)
+  fi
+  # Explicit identity overrides (--skin, --cloak, --socket, --cpu-model) must take effect even
+  # when the saved profile's tools_version matches, otherwise a stale profile.args is reused and
+  # the requested skin/cloak is silently dropped.
+  local force_regen=0
+  [[ -n "$SKIN" || "$CLOAK" == 1 || -n "$HOST_SOCKET" || -n "$CPU_MODEL" || "$CPU_PM" == 1 ]] && force_regen=1
+  if [[ "$force_regen" == 1 || ! -f "$profile_dir/profile.json" || "$have_ver" != "$want_ver" ]]; then
+    [[ -f "$profile_dir/profile.json" && "$force_regen" != 1 ]] && \
+      info "VM profile built by gen-profile ${have_ver:-<unknown>}; tools are ${want_ver:-<unknown>} — regenerating."
+    [[ "$force_regen" == 1 ]] && info "Regenerating VM profile for the requested identity options."
+    rm -f "$profile_dir"/profile.json "$profile_dir"/profile.env \
+          "$profile_dir"/profile.args "$profile_dir"/profile.conf
     generate_host_profile "$tools_dir" "$profile_dir" "$VMID" \
       || die "Could not generate a host-truth profile; verify the host socket or pass --socket explicitly"
   fi
@@ -1012,6 +1117,19 @@ PY
   chmod --reference="$conf" "$conf.realpc-tmp"; mv "$conf.realpc-tmp" "$conf" \
     || die "Could not activate the VM configuration; rollback will be used"
   ok "Applied host-truth profile, per-disk SATA identities and profile MAC to VM $VMID"
+  # Pin the VM to host CPUs (enables cpu-pm's native MWAIT/HLT + APERF/MPERF) and/or back it
+  # with hugepages. Set via the Proxmox API so the conf stays valid; rollback restores the
+  # pre-configvm conf (backed up above), which drops these keys again.
+  if [[ -n "$AFFINITY" ]]; then
+    qm set "$VMID" --affinity "$AFFINITY" >/dev/null \
+      && ok "Pinned VM $VMID to host CPUs $AFFINITY (cpu-pm on)" \
+      || warn "Could not set affinity $AFFINITY on VM $VMID"
+  fi
+  if [[ -n "$HUGEPAGES" ]]; then
+    qm set "$VMID" --hugepages "$HUGEPAGES" >/dev/null \
+      && ok "VM $VMID memory backed by ${HUGEPAGES} hugepages (host must have them reserved)" \
+      || warn "Could not set hugepages=$HUGEPAGES on VM $VMID"
+  fi
   st_set CONTRACT_VERSION 1
   st_set "CONF_SHA_$VMID" "$(sha256sum "$conf" | awk '{print $1}')"
   info "The gateway and bridge can still observe the generated MAC; this is expected network exposure."

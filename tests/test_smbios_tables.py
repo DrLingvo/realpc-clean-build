@@ -78,6 +78,20 @@ class SMBIOSTableTest(unittest.TestCase):
         self.assertIn("SMBIOS_TABLE_SET_STR(17, bank_locator_str, bank_str);", patch)
         self.assertNotIn("smbios_build_type_39_table", patch)
 
+    def test_qemu_patch_adds_default_ports_slots_and_dimm_size(self):
+        patch = (ROOT / "qemu" / "smbios.patch").read_text(encoding="utf-8")
+        for kind in (8, 9):
+            self.assertIn(f"QTAILQ_EMPTY(&type{kind})", patch)
+            self.assertIn(f"T{kind}_BASE + instance", patch)
+        self.assertIn('.external_reference = "PS/2 Keyboard"', patch)
+        self.assertIn('.external_reference = "USB 3.2 Type-A 2"', patch)
+        self.assertIn('.slot_designation = "PCIEX16", .slot_type = 0xaa', patch)
+        self.assertIn('.slot_designation = "M.2 Socket 3", .slot_type = 0x17', patch)
+        self.assertIn('.name = "size"', patch)
+        self.assertIn("type17.size = qemu_opt_get_number(opts, \"size\", 0);", patch)
+        self.assertIn("dimm_size = type17.size * MiB;", patch)
+        self.assertIn("uint64_t dimm_size = mc->smbios_memory_device_size;", patch)
+
 
 if __name__ == "__main__":
     unittest.main()
