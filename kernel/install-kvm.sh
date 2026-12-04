@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Install the kvm.ko built by build-kvm.sh, with compatibility checks, a backup and a revert.
 # EXPERIMENTAL: this replaces kvm.ko for the WHOLE HOST. Stop all VMs first.
-# Version: 1.2.0  (bump on every change to this script)
+# Version: 1.3.0  (bump on every change to this script)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 KREL=$(uname -r)
 moddir="/lib/modules/$KREL/kernel/arch/x86/kvm"
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
-VERSION="1.2.0"; echo "install-kvm.sh v$VERSION"
+VERSION="1.3.0"; echo "install-kvm.sh v$VERSION"
 
 target="$(modinfo -n kvm 2>/dev/null || true)"
 case "$target" in
@@ -97,24 +97,39 @@ fi
 # The backup is created before KVM is unloaded. Any later failure restores it automatically.
 [ -f "$backup" ] || cp -a "$target" "$backup"
 
-# Staged install: if another module holds kvm (e.g. kvmgt/GVT-g), kvm cannot be
-# unloaded, so we cannot swap live. Install to disk + initramfs only and activate on
-# reboot: at boot the patched kvm.ko loads from disk and the holder loads on top of
-# it. No live unload, no rollback. Exit 10 tells the caller a reboot is required.
+# Coexistence with GVT-g (kvmgt) and any other module holding kvm:
+# kvm cannot be unloaded while another module holds it. All VMs are already stopped
+# here, so no vGPU is active -- we try to unload those holders, do a live swap, and
+# reload them afterwards (no reboot). If a holder refuses to unload (e.g. an active
+# mdev), we reload what we removed and fall back to a STAGED install (exit 10) that
+# activates on the next boot, with the holder loading on top of the patched module.
+RELOAD_AFTER=""
 extra_holders="$(kvm_extra_holders | tr '\n' ' ' | sed 's/ *$//')"
 if [ -n "$extra_holders" ]; then
-  echo ">>> kvm is held by: $extra_holders -- cannot live-swap; performing a STAGED install. <<<"
-  write_module_file
-  depmod "$KREL"; update-initramfs -u -k "$KREL"
-  if modinfo "$target" 2>/dev/null | grep -q '^realpc:'; then
-    echo "STAGED: patched kvm.ko written to $target (backup: $backup)."
-    echo "ACTION: reboot the host to activate it; $extra_holders will load on top."
-    echo "Revert: $0 --revert"
-    exit 10
+  echo "kvm is held by: $extra_holders; trying to free it for a live swap (VMs are stopped)"
+  unloaded=""; freed=1
+  for m in $extra_holders; do
+    if modprobe -r "$m" 2>/dev/null; then unloaded="$m $unloaded"; else
+      echo "cannot unload $m (active mdev?)" >&2; freed=0; break; fi
+  done
+  if [ "$freed" = 1 ] && [ -z "$(kvm_extra_holders)" ]; then
+    echo "temporarily unloaded: $unloaded (will reload after the swap)"
+    RELOAD_AFTER="$unloaded"
+  else
+    for m in $unloaded; do modprobe "$m" 2>/dev/null || true; done
+    echo ">>> kvm still held; performing a STAGED install -- reboot required. <<<"
+    write_module_file
+    depmod "$KREL"; update-initramfs -u -k "$KREL"
+    if modinfo "$target" 2>/dev/null | grep -q '^realpc:'; then
+      echo "STAGED: patched kvm.ko written to $target (backup: $backup)."
+      echo "ACTION: reboot the host to activate it; $extra_holders will load on top."
+      echo "Revert: $0 --revert"
+      exit 10
+    fi
+    echo "staged write failed: $target has no realpc marker; restoring" >&2
+    cp -f "$backup" "$target"; depmod "$KREL"; update-initramfs -u -k "$KREL" || true
+    exit 1
   fi
-  echo "staged write failed: $target has no realpc marker; restoring" >&2
-  cp -f "$backup" "$target"; depmod "$KREL"; update-initramfs -u -k "$KREL" || true
-  exit 1
 fi
 
 installing=1; success=0
@@ -128,6 +143,9 @@ on_exit() {
     else
       echo "AUTOMATIC RESTORE FAILED: restore $backup to $target manually" >&2
     fi
+    # Reload any holder we unloaded (e.g. kvmgt), so GVT-g is not left broken on failure.
+    for m in $RELOAD_AFTER; do modprobe "$m" 2>/dev/null || \
+      echo "WARNING: could not reload $m; modprobe it or reboot" >&2; done
   fi
   exit "$rc"
 }
@@ -137,6 +155,9 @@ unload_kvm
 write_module_file
 depmod "$KREL"; update-initramfs -u -k "$KREL"
 load_kvm
+# Reload the holders we temporarily removed (e.g. kvmgt), now on top of the patched kvm.
+for m in $RELOAD_AFTER; do modprobe "$m" 2>/dev/null || \
+  echo "WARNING: could not reload $m; modprobe it or reboot to restore GVT-g" >&2; done
 if modinfo kvm 2>/dev/null | grep -q '^realpc:'; then
   echo "OK: patched kvm.ko installed; KVM is loaded"
 else
