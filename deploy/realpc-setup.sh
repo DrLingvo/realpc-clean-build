@@ -1124,11 +1124,14 @@ PY
     local ast_dir="$HOST_TOOLS_ARGS_D/$VMID"
     mkdir -p "$ast_dir" || die "Cannot create host-tools args dir $ast_dir"
     if [[ "$AST_VGA_TRACE" == 1 ]]; then
-      printf -- '-device ast-vga,trace=on\n' > "$ast_dir/60-ast-vga.args"
+      # Log to a file: PVE drops QEMU runtime stderr, so trace=on alone is lost.
+      printf -- '-device ast-vga,trace=on,logfile=/var/log/ast-vga-%s.log\n' "$VMID" \
+        > "$ast_dir/60-ast-vga.args"
     else
       printf -- '-device ast-vga\n' > "$ast_dir/60-ast-vga.args"
     fi || die "Cannot write ast-vga fragment"
     ok "ast-vga attached via managed fragment $ast_dir/60-ast-vga.args (trace=$AST_VGA_TRACE)"
+    [[ "$AST_VGA_TRACE" == 1 ]] && info "ast-vga MMIO trace will be written to /var/log/ast-vga-$VMID.log"
   fi
   local rendered; rendered=$(mktemp "$WORKDIR/.bak/${VMID}.rendered.XXXXXX")
   python3 "$tools_dir/vm-config.py" --config "$conf" --profile "$profile_dir/profile.json" \

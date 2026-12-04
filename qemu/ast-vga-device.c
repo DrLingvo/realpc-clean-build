@@ -47,6 +47,8 @@ struct ASTVGAState {
     VGACommonState vga;
     MemoryRegion mmio;
     bool trace;
+    char *logpath;        /* trace sink file; NULL/"" => stderr (lost under PVE) */
+    FILE *logfp;          /* opened in realize when trace + logpath set */
     uint16_t subvendor;   /* default Dell 0x1028 */
     uint16_t subdevice;   /* default 0x09a6      */
     uint8_t  revision;    /* default 0x02        */
@@ -68,6 +70,22 @@ static inline bool ast_is_vga_port(hwaddr addr)
     return addr >= AST_VGA_IO_LO && addr < AST_VGA_IO_HI;
 }
 
+/* Trace sink: a file if configured (survives PVE, which drops QEMU runtime
+ * stderr), else stderr. Flushed per line so nothing is lost on a guest hang. */
+static FILE *ast_fp(ASTVGAState *s)
+{
+    return s->logfp ? s->logfp : stderr;
+}
+
+static void ast_log(ASTVGAState *s, const char *dir, hwaddr off,
+                    unsigned size, uint64_t val, bool mapped)
+{
+    FILE *fp = ast_fp(s);
+    fprintf(fp, "[ast-vga] %s off=0x%05x sz=%u val=0x%0*" PRIx64 "%s\n",
+            dir, (unsigned)off, size, size * 2, val, mapped ? "" : " (unmapped)");
+    fflush(fp);
+}
+
 static uint64_t ast_vga_mmio_read(void *opaque, hwaddr addr, unsigned size)
 {
     ASTVGAState *s = opaque;
@@ -80,9 +98,7 @@ static uint64_t ast_vga_mmio_read(void *opaque, hwaddr addr, unsigned size)
         }
     }
     if (s->trace) {
-        fprintf(stderr, "[ast-vga] R off=0x%05x sz=%u => 0x%0*" PRIx64 "%s\n",
-                (unsigned)addr, size, size * 2, ret,
-                ast_is_vga_port(addr) ? "" : " (unmapped)");
+        ast_log(s, "R", addr, size, ret, ast_is_vga_port(addr));
     }
     return ret;
 }
@@ -93,9 +109,7 @@ static void ast_vga_mmio_write(void *opaque, hwaddr addr, uint64_t val,
     ASTVGAState *s = opaque;
 
     if (s->trace) {
-        fprintf(stderr, "[ast-vga] W off=0x%05x sz=%u <= 0x%0*" PRIx64 "%s\n",
-                (unsigned)addr, size, size * 2, val,
-                ast_is_vga_port(addr) ? "" : " (unmapped)");
+        ast_log(s, "W", addr, size, val, ast_is_vga_port(addr));
     }
     if (ast_is_vga_port(addr)) {
         for (unsigned i = 0; i < size; i++) {
@@ -139,6 +153,22 @@ static void ast_vga_realize(PCIDevice *dev, Error **errp)
     memory_region_init_io(&s->mmio, OBJECT(dev), &ast_vga_mmio_ops, s,
                           "ast-vga.mmio", AST_VGA_MMIO_SIZE);
     pci_register_bar(dev, 1, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
+
+    if (s->trace) {
+        if (s->logpath && s->logpath[0]) {
+            s->logfp = fopen(s->logpath, "a");  /* NULL on failure -> stderr */
+        }
+        /* Realize marker: its presence proves the device instantiated and
+         * tracing is live. If the log then shows no R/W lines, the guest
+         * driver failed before touching our register BAR (a BAR/resource
+         * issue), not on a register value. */
+        fprintf(ast_fp(s),
+                "[ast-vga] realize id=1a03:2000 rev=0x%02x subsys=%04x:%04x "
+                "vgamem=%uMB bar1-mmio=0x%x trace=on\n",
+                s->revision, s->subvendor, s->subdevice,
+                s->vga.vram_size_mb, AST_VGA_MMIO_SIZE);
+        fflush(ast_fp(s));
+    }
 }
 
 static void ast_vga_reset(DeviceState *dev)
@@ -151,6 +181,7 @@ static void ast_vga_reset(DeviceState *dev)
 static const Property ast_vga_properties[] = {
     DEFINE_PROP_UINT32("vgamem_mb", ASTVGAState, vga.vram_size_mb, 16),
     DEFINE_PROP_BOOL("trace", ASTVGAState, trace, false),
+    DEFINE_PROP_STRING("logfile", ASTVGAState, logpath),
     DEFINE_PROP_UINT16("subsys-vendor", ASTVGAState, subvendor, 0x1028),
     DEFINE_PROP_UINT16("subsys-id", ASTVGAState, subdevice, 0x09a6),
     DEFINE_PROP_UINT8("revision", ASTVGAState, revision, 0x02),
