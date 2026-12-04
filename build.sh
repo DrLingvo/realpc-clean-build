@@ -80,6 +80,12 @@ log "Applying anti-detection edits to QEMU"
   cp "$KIT/qemu/host-sensors-device.c" hw/misc/host-sensors.c
   grep -q "host-sensors.c" hw/misc/meson.build || \
     printf "\nsystem_ss.add(when: 'CONFIG_ISA_BUS', if_true: files('host-sensors.c'))\n" >> hw/misc/meson.build
+  # ast-vga: bounded ASPEED-identity display device. Opt-in per VM via -device ast-vga.
+  if [ "${AST_VGA:-1}" = 1 ]; then
+    cp "$KIT/qemu/ast-vga-device.c" hw/display/ast-vga.c
+    grep -q "ast-vga.c" hw/display/meson.build || \
+      printf "\nsystem_ss.add(when: 'CONFIG_VGA_PCI', if_true: files('ast-vga.c'))\n" >> hw/display/meson.build
+  fi
   if [ "$STRONG_PCI_IDS" = 1 ]; then bash "$KIT/qemu/strong-pci-ids.sh"; fi
   if [ "$STRONG_SUBSYS_IDS" = 1 ]; then bash "$KIT/qemu/strong-subsys-ids.sh"; fi
   if [ "$STRONG_FW_CFG" = 1 ]; then bash "$KIT/qemu/strong-fw-cfg.sh"; fi
