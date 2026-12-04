@@ -69,7 +69,7 @@ CFG_SOURCE_ASSET="SOURCE-COMMIT"
 
 set -uo pipefail
 
-SCRIPT_VERSION="1.13.0"  # shown at startup; bump on every change to this script
+SCRIPT_VERSION="1.14.0"  # shown at startup; bump on every change to this script
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SELF_NAME%.*}"
@@ -902,29 +902,49 @@ install_selected_module(){
 # off" footgun, so report it loudly. The in-guest CPUID surface is confirmed separately by
 # cloak-selftest.exe run inside the VM.
 vm_cloak_marked(){ # $1 = vmid; returns 0 when that VM's args request the cloak
-  local vmid="$1" pargs="$WORKDIR/profiles/$vmid/profile.args"
+  local vmid="${1:-}"; [[ -n "$vmid" ]] || return 1
+  local pargs="$WORKDIR/profiles/$vmid/profile.args"
   { [[ -f "$pargs" ]] && grep -q 'realpc-cloak=on' "$pargs"; } && return 0
   qm config "$vmid" 2>/dev/null | grep -q 'realpc-cloak=on' && return 0
   return 1
 }
+# True only when the module CURRENTLY LOADED in RAM is our patched one, by matching
+# the loaded srcversion against the on-disk patched kvm.ko. on-disk marker alone is
+# not enough: a stale stock module can stay resident (e.g. staged install not yet
+# rebooted, or initramfs still carrying stock). This is the real cloak gate.
+loaded_mod_is_ours(){
+  local rel disk ld od
+  rel="$(uname -r)"; disk="/lib/modules/$rel/kernel/arch/x86/kvm/kvm.ko"
+  [[ -e "$disk.zst" ]] && disk="$disk.zst"; [[ -e "$disk.xz" ]] && disk="$disk.xz"
+  [[ -r /sys/module/kvm/srcversion ]] || return 1
+  ld="$(cat /sys/module/kvm/srcversion 2>/dev/null || true)"
+  od="$(modinfo -F srcversion "$disk" 2>/dev/null || true)"
+  [[ -n "$ld" && "$ld" == "$od" ]] && mod_is_ours
+}
 cloak_report(){
-  local mod_ok=0; mod_is_ours && mod_ok=1
-  if [[ -n "$VMID" ]]; then
+  local disk_ok=0 live_ok=0
+  mod_is_ours && disk_ok=1
+  loaded_mod_is_ours && live_ok=1
+  if [[ -n "${VMID:-}" ]]; then
     if vm_cloak_marked "$VMID"; then
-      if [[ "$mod_ok" == 1 ]]; then
-        ok "Cloak: VM $VMID is marked (realpc-cloak=on) and the on-disk kvm.ko honors it"
+      if [[ "$live_ok" == 1 ]]; then
+        ok "Cloak: VM $VMID marked (realpc-cloak=on) and the LOADED kvm.ko is patched -- cloak ACTIVE"
         info "Confirm in-guest: run cloak-selftest.exe inside VM $VMID"
+      elif [[ "$disk_ok" == 1 ]]; then
+        err "Cloak: VM $VMID marked and patched kvm.ko is on disk, but the LOADED module is stock -- cloak OFF. Reboot the host (staged install), then recheck."
       else
-        err "Cloak: VM $VMID is marked realpc-cloak=on but the on-disk kvm.ko is stock -- anti-detection is OFF for this VM. Install the open module: --mode strong"
+        err "Cloak: VM $VMID marked realpc-cloak=on but kvm.ko is stock -- cloak OFF. Install: --mode strong"
       fi
     else
-      echo "Cloak:        VM $VMID is not marked for cloak (stock KVM for this guest)"
-      [[ "$mod_ok" == 1 ]] && info "Enable it with: --mode configvm --vmid $VMID --cloak"
+      echo "Cloak:        VM $VMID is NOT marked for cloak (stock KVM for this guest)"
+      [[ "$live_ok" == 1 ]] && info "Enable it with: --mode configvm --vmid $VMID --cloak"
     fi
-  elif [[ "$mod_ok" == 1 ]]; then
-    echo "Cloak:        on-disk kvm.ko can cloak; pass --vmid N to check a specific VM"
+  elif [[ "$live_ok" == 1 ]]; then
+    echo "Cloak:        loaded kvm.ko is patched; pass --vmid N to check a specific VM"
+  elif [[ "$disk_ok" == 1 ]]; then
+    echo "Cloak:        patched kvm.ko on disk but STOCK module loaded -- reboot to activate"
   else
-    echo "Cloak:        on-disk kvm.ko is stock (no per-VM cloak until --mode strong)"
+    echo "Cloak:        stock kvm.ko (no per-VM cloak until --mode strong)"
   fi
 }
 
@@ -947,7 +967,10 @@ do_check(){
   mokutil --sb-state >/dev/null 2>&1 && echo "Secure Boot:  $(mokutil --sb-state 2>/dev/null)" || echo "Secure Boot:  unknown"
   if mod_is_ours; then ok "The on-disk kvm.ko has the realpc marker"
   else echo "kvm.ko:       stock or no realpc marker on disk"; fi
-  [[ -d /sys/module/kvm ]] && echo "KVM:          module loaded" || echo "KVM:          module not loaded"
+  if [[ -d /sys/module/kvm ]]; then
+    if loaded_mod_is_ours; then ok "KVM: the LOADED module is the patched kvm.ko"
+    else echo "KVM:          module loaded, but it is STOCK (not the patched on-disk kvm.ko) -- reboot/reload needed"; fi
+  else echo "KVM:          module not loaded"; fi
   local run; run="$(qm list 2>/dev/null|awk '$3=="running"{print $1}'|tr '\n' ' ')"
   [[ -n "$run" ]] && warn "Running VMs: $run"
   cloak_report
