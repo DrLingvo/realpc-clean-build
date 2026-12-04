@@ -42,6 +42,10 @@ CFG_HOST_SENSORS=1                        # configvm: 1 = expose host thermal/RA
 CFG_PMU=1                                 # configvm: 1 = expose the vPMU; 0 = off
 CFG_CLOAK=0                               # configvm: 1 = mark this VM for the patched kvm.ko (cloak); 0 = off.
                                           # Default 0: opt-in per-VM anti-detect. The --cloak flag sets 1.
+CFG_AST_VGA=0                             # configvm: 1 = attach the ast-vga display device to this VM as a
+                                          # realpc-managed args.d fragment (cloak/skin preserved). --ast-vga
+                                          # sets 1; --ast-vga-trace sets 1 and enables MMIO tracing.
+CFG_AST_VGA_TRACE=0                       # configvm: 1 = ast-vga,trace=on (bring-up/debug only).
                                           #   Needs the kvm.ko installed (strong mode); 0 = normal guest.
 CFG_SKIN=""                               # configvm: apply a hardware skin. A skins/ name (e.g.
                                           # dell-optiplex-5080) resolved in the VM tools, or a path to a
@@ -75,6 +79,7 @@ DOWNLOAD="$CFG_DOWNLOAD"; LOG="$CFG_LOG"; LOGFILE="$CFG_LOGFILE"; VMID="$CFG_VMI
 YES="$CFG_YES"; CPU_MODEL=""; HOST_SOCKET=""; KSRC="$CFG_KSRC"; KVM_BUILD="$CFG_KVM_BUILD"
 SKIP_DISK_SIZE="$CFG_SKIP_DISK_SIZE"; ALLOW_FOREIGN_PKG="$CFG_ALLOW_FOREIGN_PKG"
 HOST_SENSORS="$CFG_HOST_SENSORS"; PMU_ON="$CFG_PMU"; CLOAK="$CFG_CLOAK"; CPU_PM="$CFG_CPU_PM"; SKIN="$CFG_SKIN"
+AST_VGA="$CFG_AST_VGA"; AST_VGA_TRACE="$CFG_AST_VGA_TRACE"
 AFFINITY="$CFG_AFFINITY"; HUGEPAGES="$CFG_HUGEPAGES"
 
 usage(){
@@ -94,6 +99,10 @@ Options:
   --cpu-model NAME  Override the CPU model written by configvm
   --cloak           configvm: mark this VM for the patched kvm.ko (per-VM anti-detect; needs
                     strong mode). Closes KVM/hypervisor interception on this VM only.
+  --ast-vga         configvm: attach the ast-vga display device to this VM (managed args.d
+                    fragment; coexists with cloak/skin, no manual -args editing).
+  --ast-vga-trace   configvm: like --ast-vga but with trace=on (logs MMIO register access to
+                    the VM's QEMU stderr; bring-up/debug only).
   --skin NAME|PATH  configvm: apply a hardware skin. A skins/ name (e.g. dell-optiplex-5080)
                     or a path to a realpc-skin-collect.py JSON. Sets SMBIOS + ACPI OEM per VM.
   --affinity LIST   configvm: pin the VM to host CPUs (e.g. "0-7,8-15", one socket) and enable
@@ -136,6 +145,8 @@ while [[ $# -gt 0 ]]; do
     --socket) HOST_SOCKET="${2:?missing value for --socket}"; shift 2 ;;
     --cpu-model) CPU_MODEL="${2:?missing value for --cpu-model}"; shift 2 ;;
     --cloak) CLOAK=1; shift ;;
+    --ast-vga) AST_VGA=1; shift ;;
+    --ast-vga-trace) AST_VGA=1; AST_VGA_TRACE=1; shift ;;
     --skin) SKIN="${2:?missing value for --skin}"; shift 2 ;;
     --kvm-prebuilt) KVM_BUILD=0; shift ;;
     --kvm-build) KVM_BUILD=1; shift ;;
@@ -1106,6 +1117,18 @@ PY
     python3 "$tools_dir/vm-config.py" --config "$conf" --vmid "$VMID" --resize-up \
       || die "Disk resize to a real SKU size failed; no configuration was written (try --skip-disk-size to test on block storage)"
     info "Disk growth is not undone by rollback (growing a thin disk is safe and reversible only by you)"
+  fi
+  # Managed ast-vga attachment: write the device as a realpc-owned args.d fragment so the
+  # rebuilt args below pick it up (cloak/skin preserved). Opt-in via --ast-vga/--ast-vga-trace.
+  if [[ "$AST_VGA" == 1 ]]; then
+    local ast_dir="$HOST_TOOLS_ARGS_D/$VMID"
+    mkdir -p "$ast_dir" || die "Cannot create host-tools args dir $ast_dir"
+    if [[ "$AST_VGA_TRACE" == 1 ]]; then
+      printf -- '-device ast-vga,trace=on\n' > "$ast_dir/60-ast-vga.args"
+    else
+      printf -- '-device ast-vga\n' > "$ast_dir/60-ast-vga.args"
+    fi || die "Cannot write ast-vga fragment"
+    ok "ast-vga attached via managed fragment $ast_dir/60-ast-vga.args (trace=$AST_VGA_TRACE)"
   fi
   local rendered; rendered=$(mktemp "$WORKDIR/.bak/${VMID}.rendered.XXXXXX")
   python3 "$tools_dir/vm-config.py" --config "$conf" --profile "$profile_dir/profile.json" \
