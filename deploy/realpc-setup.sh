@@ -80,6 +80,7 @@ YES="$CFG_YES"; CPU_MODEL=""; HOST_SOCKET=""; KSRC="$CFG_KSRC"; KVM_BUILD="$CFG_
 SKIP_DISK_SIZE="$CFG_SKIP_DISK_SIZE"; ALLOW_FOREIGN_PKG="$CFG_ALLOW_FOREIGN_PKG"
 HOST_SENSORS="$CFG_HOST_SENSORS"; PMU_ON="$CFG_PMU"; CLOAK="$CFG_CLOAK"; CPU_PM="$CFG_CPU_PM"; SKIN="$CFG_SKIN"
 AST_VGA="$CFG_AST_VGA"; AST_VGA_TRACE="$CFG_AST_VGA_TRACE"
+STRONG_REBOOT_REQUIRED=0   # set when kvm.ko was staged (kvm held by kvmgt/other) and needs a reboot
 AFFINITY="$CFG_AFFINITY"; HUGEPAGES="$CFG_HUGEPAGES"
 
 usage(){
@@ -834,7 +835,16 @@ install_module_file(){
   # Save the exact module active before this operation. On repeat strong updates
   # this is the previous custom module, not an older stock-only backup.
   backup_current_module "$rel"
-  bash "$WORKDIR/kernel/install-kvm.sh" --yes || die "kvm.ko installation failed; changes will be rolled back"
+  local rc=0
+  bash "$WORKDIR/kernel/install-kvm.sh" --yes || rc=$?
+  if [[ "$rc" == 10 ]]; then
+    # Staged: kvm is held by another module (e.g. kvmgt/GVT-g), so it was written to
+    # disk + initramfs and will activate on the next boot. Not a failure; no rollback.
+    STRONG_REBOOT_REQUIRED=1
+    warn "Patched kvm.ko was STAGED (kvm is held by kvmgt/GVT-g or another module) -- a REBOOT is required to activate cloak. It loads at boot; GVT-g (kvmgt) loads on top."
+    return 0
+  fi
+  [[ "$rc" == 0 ]] || die "kvm.ko installation failed; changes will be rolled back"
   [[ -d /sys/module/kvm ]] || die "KVM is not loaded after installation; changes will be rolled back"
 }
 
@@ -1193,3 +1203,8 @@ case "$MODE" in
     ;;
   *) die "Mode must be check, normal, strong, update, configvm, all or rollback" ;;
 esac
+
+if [[ "${STRONG_REBOOT_REQUIRED:-0}" == 1 ]]; then
+  echo
+  warn "REBOOT REQUIRED: reboot the host now to activate the patched kvm.ko (it coexists with kvmgt/GVT-g, which loads on top). After reboot verify with: $0 --mode check"
+fi
