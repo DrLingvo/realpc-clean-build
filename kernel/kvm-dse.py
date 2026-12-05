@@ -90,8 +90,9 @@ static const u8 realpc_ci_sig[6] = { 0x89, 0x0d, 0x6f, 0x44, 0xff, 0xff };
 
 static DEFINE_SPINLOCK(realpc_dse_lock);
 static struct kvm *realpc_dse_vms[REALPC_DSE_MAX];
-static bool  realpc_dse_done[REALPC_DSE_MAX];
+static bool  realpc_dse_done[REALPC_DSE_MAX];  /* permanently stop (gave up / refused) */
 static u64   realpc_dse_ntos[REALPC_DSE_MAX];
+static u64   realpc_dse_ci[REALPC_DSE_MAX];
 static u64   realpc_dse_ticks[REALPC_DSE_MAX];
 /* Fast host-wide gate: when no VM has opted in, realpc_is_dse() returns on a single atomic
  * read, so the CPUID hot path costs ~nothing for every normal guest. */
@@ -133,6 +134,7 @@ void realpc_set_dse(struct kvm *kvm)
 		realpc_dse_vms[slot] = kvm;
 		realpc_dse_done[slot] = false;
 		realpc_dse_ntos[slot] = 0;
+		realpc_dse_ci[slot] = 0;
 		realpc_dse_ticks[slot] = 0;
 		atomic_inc(&realpc_dse_active);
 	}
@@ -150,6 +152,7 @@ void realpc_clear_dse(struct kvm *kvm)
 			realpc_dse_vms[i] = NULL;
 			realpc_dse_done[i] = false;
 			realpc_dse_ntos[i] = 0;
+			realpc_dse_ci[i] = 0;
 			realpc_dse_ticks[i] = 0;
 			atomic_dec(&realpc_dse_active);
 		}
@@ -360,10 +363,9 @@ void realpc_dse_tick(struct kvm_vcpu *vcpu)
 	struct kvm *kvm = vcpu->kvm;
 	unsigned long flags;
 	int i, slot = -1;
-	bool done;
-	u64 ntos, ticks, cr3, ci = 0;
+	bool stop;
+	u64 ntos, ci, ticks, cr3;
 	gpa_t gpa = 0;
-	u8 sig[6];
 	u32 opt = 0;
 
 	spin_lock_irqsave(&realpc_dse_lock, flags);
@@ -376,27 +378,30 @@ void realpc_dse_tick(struct kvm_vcpu *vcpu)
 		spin_unlock_irqrestore(&realpc_dse_lock, flags);
 		return;
 	}
-	done = realpc_dse_done[slot];
+	stop = realpc_dse_done[slot];
 	ntos = realpc_dse_ntos[slot];
+	ci = realpc_dse_ci[slot];
 	ticks = realpc_dse_ticks[slot]++;
 	spin_unlock_irqrestore(&realpc_dse_lock, flags);
 
-	if (done)
+	if (stop)
 		return;
-	if (ticks > (1ULL << 20))           /* give up after a bounded effort (fail-closed) */
-		goto mark_done;
 
 	cr3 = kvm_read_cr3(vcpu);
 	if (!cr3)
 		return;
 
+	/* Stage 1: find ntoskrnl (expensive scan, throttled). Give up (not a Windows guest)
+	 * after a bounded number of attempts -- fail-closed, never guesses. */
 	if (!ntos) {
 		u64 rip;
 
-		if (ticks & 0xff)           /* throttle the expensive image scan */
+		if (ticks & 0xff)                 /* throttle the image scan */
 			return;
+		if (ticks > (256ULL * 256))       /* ~256 scans, still no ntoskrnl */
+			goto give_up;
 		rip = kvm_rip_read(vcpu);
-		if ((rip >> 48) != 0xffff)  /* need a ring-0 (kernel) RIP to anchor the scan */
+		if ((rip >> 48) != 0xffff)        /* need a ring-0 (kernel) RIP to anchor */
 			return;
 		if (!realpc_find_ntos(kvm, cr3, rip, &ntos))
 			return;
@@ -407,16 +412,34 @@ void realpc_dse_tick(struct kvm_vcpu *vcpu)
 		pr_info("realpc-dse: kvm %p ntoskrnl base %llx (rip %llx)\n", kvm, ntos, rip);
 	}
 
-	if (!realpc_find_ci(kvm, cr3, ntos, &ci))   /* ci.dll not mapped in this CR3 yet */
+	/* ntoskrnl known: run the rest only every 64th CPUID (cheap, still catches g_CiOptions
+	 * soon after CipInitialize sets it). */
+	if (ticks & 0x3f)
 		return;
 
-	/* fail-closed: confirm the pinned build before trusting the g_CiOptions RVA */
-	if (!realpc_read_gva(kvm, cr3, ci + REALPC_CI_SIG_RVA, sig, 6) ||
-	    memcmp(sig, realpc_ci_sig, 6)) {
-		pr_warn("realpc-dse: kvm %p ci.dll %llx signature mismatch -- refusing (need 10.0.19041.3636)\n",
-			kvm, ci);
-		goto mark_done;
+	/* Stage 2: find ci.dll and validate the pinned build signature, once. */
+	if (!ci) {
+		u8 sig[6];
+
+		if (!realpc_find_ci(kvm, cr3, ntos, &ci))   /* not loaded / wrong CR3 yet */
+			return;
+		if (!realpc_read_gva(kvm, cr3, ci + REALPC_CI_SIG_RVA, sig, 6) ||
+		    memcmp(sig, realpc_ci_sig, 6)) {
+			pr_warn("realpc-dse: kvm %p ci.dll %llx signature mismatch -- refusing (need 10.0.19041.3636)\n",
+				kvm, ci);
+			goto give_up;
+		}
+		spin_lock_irqsave(&realpc_dse_lock, flags);
+		if (realpc_dse_vms[slot] == kvm)
+			realpc_dse_ci[slot] = ci;
+		spin_unlock_irqrestore(&realpc_dse_lock, flags);
+		pr_info("realpc-dse: kvm %p ci.dll %llx located, arming g_CiOptions (RVA 0x%x)\n",
+			kvm, ci, (unsigned int)REALPC_CI_G_CIOPTIONS_RVA);
 	}
+
+	/* Stage 3: keep g_CiOptions at 0. An early-boot read of 0 is NOT final -- CipInitialize
+	 * may not have written the enforced value yet -- so we do NOT latch on a zero: we zero it
+	 * whenever it is nonzero. This also self-heals any later re-init. */
 	if (!realpc_gva_to_gpa(kvm, cr3, ci + REALPC_CI_G_CIOPTIONS_RVA, &gpa))
 		return;
 	if (kvm_read_guest(kvm, gpa, &opt, 4))
@@ -427,11 +450,10 @@ void realpc_dse_tick(struct kvm_vcpu *vcpu)
 		if (!kvm_write_guest(kvm, gpa, &zero, 4))
 			pr_info("realpc-dse: kvm %p g_CiOptions %x -> 0 (ci %llx gpa %llx) DSE OFF\n",
 				kvm, opt, ci, (u64)gpa);
-	} else {
-		pr_info("realpc-dse: kvm %p g_CiOptions already 0 (ci %llx)\n", kvm, ci);
 	}
+	return;
 
-mark_done:
+give_up:
 	spin_lock_irqsave(&realpc_dse_lock, flags);
 	if (realpc_dse_vms[slot] == kvm)
 		realpc_dse_done[slot] = true;
