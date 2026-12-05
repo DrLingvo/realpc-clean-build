@@ -69,6 +69,7 @@ def insert_at_body_start(text, signature, code, label):
 # declared. All guest access goes through kvm_{read,write}_guest, which bounds-check the GPA
 # against the memslots -- this code never dereferences a host pointer derived from guest data.
 DSE_SRC = r"""
+/* realpc_dse_engine_start */
 /* ====================================================================================
  * realpc DSE (Build B, write-zero): locate CI!g_CiOptions in an opted-in guest and clear it.
  * Gated per-VM on the realpc-dse marker (cpuid.c). Fail-closed: no write without the pinned
@@ -286,13 +287,15 @@ static bool realpc_find_export(struct kvm *kvm, u64 cr3, u64 base, const char *w
 	return false;
 }
 
-/* From MSR_LSTAR (inside ntoskrnl .text) scan down for the ntoskrnl image base. */
-static bool realpc_find_ntos(struct kvm *kvm, u64 cr3, u64 lstar, u64 *ntos)
+/* From a kernel-mode anchor VA (the guest RIP at a ring-0 CPUID, inside ntoskrnl or a
+ * driver) scan DOWN for the ntoskrnl image base, verified by its export name. ntoskrnl is
+ * normally the lowest-loaded kernel module, so a downward scan from any driver reaches it. */
+static bool realpc_find_ntos(struct kvm *kvm, u64 cr3, u64 anchor, u64 *ntos)
 {
-	u64 page = lstar & ~0xfffULL;
+	u64 page = anchor & ~0xfffULL;
 	int i;
 
-	for (i = 0; i < 0x2000; i++, page -= 0x1000) {
+	for (i = 0; i < 0x8000; i++, page -= 0x1000) {
 		u16 mz;
 
 		if (!realpc_read_gva(kvm, cr3, page, &mz, 2) || mz != 0x5a4d)
@@ -358,7 +361,7 @@ void realpc_dse_tick(struct kvm_vcpu *vcpu)
 	unsigned long flags;
 	int i, slot = -1;
 	bool done;
-	u64 ntos, ticks, cr3, lstar = 0, ci = 0;
+	u64 ntos, ticks, cr3, ci = 0;
 	gpa_t gpa = 0;
 	u8 sig[6];
 	u32 opt = 0;
@@ -388,19 +391,20 @@ void realpc_dse_tick(struct kvm_vcpu *vcpu)
 		return;
 
 	if (!ntos) {
+		u64 rip;
+
 		if (ticks & 0xff)           /* throttle the expensive image scan */
 			return;
-		if (kvm_get_msr(vcpu, MSR_LSTAR, &lstar) || !lstar)
+		rip = kvm_rip_read(vcpu);
+		if ((rip >> 48) != 0xffff)  /* need a ring-0 (kernel) RIP to anchor the scan */
 			return;
-		if ((lstar >> 48) != 0xffff)  /* canonical kernel VA only */
-			return;
-		if (!realpc_find_ntos(kvm, cr3, lstar, &ntos))
+		if (!realpc_find_ntos(kvm, cr3, rip, &ntos))
 			return;
 		spin_lock_irqsave(&realpc_dse_lock, flags);
 		if (realpc_dse_vms[slot] == kvm)
 			realpc_dse_ntos[slot] = ntos;
 		spin_unlock_irqrestore(&realpc_dse_lock, flags);
-		pr_info("realpc-dse: kvm %p ntoskrnl base %llx (lstar %llx)\n", kvm, ntos, lstar);
+		pr_info("realpc-dse: kvm %p ntoskrnl base %llx (rip %llx)\n", kvm, ntos, rip);
 	}
 
 	if (!realpc_find_ci(kvm, cr3, ntos, &ci))   /* ci.dll not mapped in this CR3 yet */
@@ -463,16 +467,16 @@ else:
         "kvm_arch_destroy_vm (realpc_clear_dse)",
     )
 
-    # Forward prototypes before the earliest referencing function in x86.c.
+    # Forward prototypes for the 4 non-static DSE functions, placed before BOTH the engine
+    # block (which defines them -- a definition is not its own prototype under
+    # -Werror=missing-prototypes) and kvm_arch_destroy_vm (which calls realpc_clear_dse).
+    # Anchor on the engine's sentinel so the protos always precede the definitions.
     if "realpc_dse_prototypes" not in src:
-        ref_signatures = (
-            "void kvm_arch_destroy_vm(struct kvm *kvm)",
-            "int kvm_emulate_hypercall(struct kvm_vcpu *vcpu)",
-        )
-        ref_positions = [p for p in (src.find(s) for s in ref_signatures) if p >= 0]
-        if not ref_positions:
-            raise SystemExit("Cannot place realpc DSE prototypes: no reference function found")
-        proto_at = src.rfind("\n", 0, min(ref_positions)) + 1
+        cands = [p for p in (src.find("/* realpc_dse_engine_start */"),
+                             src.find("void kvm_arch_destroy_vm(struct kvm *kvm)")) if p >= 0]
+        if not cands:
+            raise SystemExit("Cannot place realpc DSE prototypes: no anchor found")
+        proto_at = src.rfind("\n", 0, min(cands)) + 1
         src = src[:proto_at] + DSE_PROTOS + src[proto_at:]
 
 # ----------------------------------------------------------------------------------------
