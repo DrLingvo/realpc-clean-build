@@ -86,6 +86,20 @@ log "Applying anti-detection edits to QEMU"
     grep -q "ast-vga.c" hw/display/meson.build || \
       printf "\nsystem_ss.add(when: 'CONFIG_VGA_PCI', if_true: files('ast-vga.c'))\n" >> hw/display/meson.build
   fi
+  # vmvga: VMware SVGA II (qemus/qemu-vmvga fork) -- full WDDM GPU for the guest,
+  # opt-in per VM via -device vmvga. The fork replaces the stock vmware_vga.c and
+  # adds a 3D stack; 3D is dlopen(dxvk-native) at RUNTIME (needs vmport=on), so the
+  # tree builds with no Vulkan/dxvk build dependency. For anti-detect we run 2D with
+  # vmport OFF, leaving the 3D path inert. See qemu/vmvga/UPSTREAM-COMMIT.
+  if [ "${VMVGA:-0}" = 1 ]; then
+    cp "$KIT/qemu/vmvga/hw/display/"*.c hw/display/
+    mkdir -p hw/display/include
+    cp "$KIT/qemu/vmvga/hw/display/include/"* hw/display/include/
+    cp "$KIT/qemu/vmvga/hw/i386/vmport.c" hw/i386/vmport.c
+    cp "$KIT/qemu/vmvga/hw/i386/vmport-vmvga.h" hw/i386/
+    grep -q "vmware_vga_3d.c" hw/display/meson.build || \
+      sed -i "s@files('vmware_vga.c')@files('vmware_vga.c', 'vmware_vga_3d.c', 'vmware_vga_3d_state.c', 'vmware_vga_gmr.c', 'vmware_vga_vgpu9.c', 'vmware_vga_vgpu10.c', 'vmware_vga_vgpu11.c', 'vmware_vga_dxvk.c', 'vmware_vga_dxvk_wsi.c')@" hw/display/meson.build
+  fi
   if [ "$STRONG_PCI_IDS" = 1 ]; then bash "$KIT/qemu/strong-pci-ids.sh"; fi
   if [ "$STRONG_SUBSYS_IDS" = 1 ]; then bash "$KIT/qemu/strong-subsys-ids.sh"; fi
   if [ "$STRONG_FW_CFG" = 1 ]; then bash "$KIT/qemu/strong-fw-cfg.sh"; fi

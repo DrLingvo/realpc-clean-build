@@ -47,6 +47,9 @@ CFG_AST_VGA=0                             # configvm: 1 = attach the ast-vga dis
                                           # sets 1; --ast-vga-trace sets 1 and enables MMIO tracing.
 CFG_AST_VGA_TRACE=0                       # configvm: 1 = ast-vga,trace=on (bring-up/debug only).
                                           #   Needs the kvm.ko installed (strong mode); 0 = normal guest.
+CFG_VMVGA=0                               # configvm: 1 = attach the vmvga (VMware SVGA II) display
+                                          # device to this VM as a realpc-managed args.d fragment
+                                          # (cloak/skin preserved). --vmvga sets 1. 2D path, vmport off.
 CFG_SKIN=""                               # configvm: apply a hardware skin. A skins/ name (e.g.
                                           # dell-optiplex-5080) resolved in the VM tools, or a path to a
                                           # realpc-skin-collect.py JSON. Empty = random/platform profile.
@@ -69,7 +72,7 @@ CFG_SOURCE_ASSET="SOURCE-COMMIT"
 
 set -uo pipefail
 
-SCRIPT_VERSION="1.14.0"  # shown at startup; bump on every change to this script
+SCRIPT_VERSION="1.15.0"  # shown at startup; bump on every change to this script
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SELF_NAME%.*}"
@@ -79,7 +82,7 @@ DOWNLOAD="$CFG_DOWNLOAD"; LOG="$CFG_LOG"; LOGFILE="$CFG_LOGFILE"; VMID="$CFG_VMI
 YES="$CFG_YES"; CPU_MODEL=""; HOST_SOCKET=""; KSRC="$CFG_KSRC"; KVM_BUILD="$CFG_KVM_BUILD"
 SKIP_DISK_SIZE="$CFG_SKIP_DISK_SIZE"; ALLOW_FOREIGN_PKG="$CFG_ALLOW_FOREIGN_PKG"
 HOST_SENSORS="$CFG_HOST_SENSORS"; PMU_ON="$CFG_PMU"; CLOAK="$CFG_CLOAK"; CPU_PM="$CFG_CPU_PM"; SKIN="$CFG_SKIN"
-AST_VGA="$CFG_AST_VGA"; AST_VGA_TRACE="$CFG_AST_VGA_TRACE"
+AST_VGA="$CFG_AST_VGA"; AST_VGA_TRACE="$CFG_AST_VGA_TRACE"; VMVGA="$CFG_VMVGA"
 STRONG_REBOOT_REQUIRED=0   # set when kvm.ko was staged (kvm held by kvmgt/other) and needs a reboot
 AFFINITY="$CFG_AFFINITY"; HUGEPAGES="$CFG_HUGEPAGES"
 
@@ -104,6 +107,8 @@ Options:
                     fragment; coexists with cloak/skin, no manual -args editing).
   --ast-vga-trace   configvm: like --ast-vga but with trace=on (logs MMIO register access to
                     the VM's QEMU stderr; bring-up/debug only).
+  --vmvga           configvm: attach the vmvga (VMware SVGA II) display device to this VM
+                    (managed args.d fragment; coexists with cloak/skin). 2D, vmport off.
   --skin NAME|PATH  configvm: apply a hardware skin. A skins/ name (e.g. dell-optiplex-5080)
                     or a path to a realpc-skin-collect.py JSON. Sets SMBIOS + ACPI OEM per VM.
   --affinity LIST   configvm: pin the VM to host CPUs (e.g. "0-7,8-15", one socket) and enable
@@ -148,6 +153,7 @@ while [[ $# -gt 0 ]]; do
     --cloak) CLOAK=1; shift ;;
     --ast-vga) AST_VGA=1; shift ;;
     --ast-vga-trace) AST_VGA=1; AST_VGA_TRACE=1; shift ;;
+    --vmvga) VMVGA=1; shift ;;
     --skin) SKIN="${2:?missing value for --skin}"; shift 2 ;;
     --kvm-prebuilt) KVM_BUILD=0; shift ;;
     --kvm-build) KVM_BUILD=1; shift ;;
@@ -1165,6 +1171,14 @@ PY
     fi || die "Cannot write ast-vga fragment"
     ok "ast-vga attached via managed fragment $ast_dir/60-ast-vga.args (trace=$AST_VGA_TRACE)"
     [[ "$AST_VGA_TRACE" == 1 ]] && info "ast-vga MMIO trace will be written to /var/log/ast-vga-$VMID.log"
+  fi
+  # Managed vmvga (VMware SVGA II) attachment: same mechanism as ast-vga. 2D path; vmport is
+  # left off (3D/backdoor is a VMware tell). Opt-in via --vmvga.
+  if [[ "$VMVGA" == 1 ]]; then
+    local vmvga_dir="$HOST_TOOLS_ARGS_D/$VMID"
+    mkdir -p "$vmvga_dir" || die "Cannot create host-tools args dir $vmvga_dir"
+    printf -- '-device vmvga\n' > "$vmvga_dir/61-vmvga.args" || die "Cannot write vmvga fragment"
+    ok "vmvga attached via managed fragment $vmvga_dir/61-vmvga.args (2D, vmport off)"
   fi
   local rendered; rendered=$(mktemp "$WORKDIR/.bak/${VMID}.rendered.XXXXXX")
   python3 "$tools_dir/vm-config.py" --config "$conf" --profile "$profile_dir/profile.json" \
