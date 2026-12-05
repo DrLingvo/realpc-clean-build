@@ -52,6 +52,7 @@ struct ASTVGAState {
     uint16_t subvendor;   /* default Dell 0x1028 */
     uint16_t subdevice;   /* default 0x09a6      */
     uint8_t  revision;    /* default 0x02        */
+    unsigned cfg_log;     /* PCI config-space trace line budget (deep-trace) */
 };
 
 static const VMStateDescription vmstate_ast_vga = {
@@ -129,6 +130,61 @@ static const MemoryRegionOps ast_vga_mmio_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
+/*
+ * Deep-trace (T2 diagnosis): the driver Code-43s without ever touching our MMIO
+ * BAR, so instrument the PCI config space to see what it DOES touch first --
+ * whether the BARs get assigned/enabled and whether it probes the expansion-ROM
+ * BAR (0x30) for a video BIOS. Pure instrumentation: config access is forwarded
+ * unchanged to the PCI defaults, so device behaviour is identical to before.
+ */
+#define AST_CFG_LOG_MAX 64
+
+/* Annotate config offsets that matter for bring-up; empty string otherwise. */
+static const char *ast_cfg_note(uint32_t addr, int len)
+{
+    uint32_t end = addr + (unsigned)len;   /* exclusive */
+    if (addr < 0x08 && end > 0x04) return " [command/status]";
+    if (addr < 0x34 && end > 0x30) return " [rom-bar]";
+    if (addr < 0x28 && end > 0x10) return " [bar]";
+    if (addr < 0x40 && end > 0x3c) return " [intr]";
+    return "";
+}
+
+static uint32_t ast_vga_config_read(PCIDevice *d, uint32_t addr, int len)
+{
+    ASTVGAState *s = AST_VGA(d);
+    uint32_t val = pci_default_read_config(d, addr, len);
+
+    if (s->trace) {
+        const char *note = ast_cfg_note(addr, len);
+        /* Key offsets always; other reads up to a budget (full-config scans
+         * repeat and would otherwise flood the trace). */
+        if (note[0] || s->cfg_log < AST_CFG_LOG_MAX) {
+            fprintf(ast_fp(s),
+                    "[ast-vga] cfg-rd off=0x%02x len=%d val=0x%0*x%s\n",
+                    addr, len, len * 2, val, note);
+            fflush(ast_fp(s));
+            s->cfg_log++;
+        }
+    }
+    return val;
+}
+
+static void ast_vga_config_write(PCIDevice *d, uint32_t addr, uint32_t val,
+                                 int len)
+{
+    ASTVGAState *s = AST_VGA(d);
+
+    if (s->trace) {
+        /* Writes are few (BAR programming, command enable) -- always log. */
+        fprintf(ast_fp(s),
+                "[ast-vga] cfg-wr off=0x%02x len=%d val=0x%0*x%s\n",
+                addr, len, len * 2, val, ast_cfg_note(addr, len));
+        fflush(ast_fp(s));
+    }
+    pci_default_write_config(d, addr, val, len);
+}
+
 static void ast_vga_realize(PCIDevice *dev, Error **errp)
 {
     ASTVGAState *s = AST_VGA(dev);
@@ -164,7 +220,7 @@ static void ast_vga_realize(PCIDevice *dev, Error **errp)
          * issue), not on a register value. */
         fprintf(ast_fp(s),
                 "[ast-vga] realize id=1a03:2000 rev=0x%02x subsys=%04x:%04x "
-                "vgamem=%uMB bar1-mmio=0x%x trace=on\n",
+                "vgamem=%uMB bar1-mmio=0x%x trace=on features=cfgtrace\n",
                 s->revision, s->subvendor, s->subdevice,
                 s->vga.vram_size_mb, AST_VGA_MMIO_SIZE);
         fflush(ast_fp(s));
@@ -193,6 +249,8 @@ static void ast_vga_class_init(ObjectClass *klass, const void *data)
     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
 
     k->realize = ast_vga_realize;
+    k->config_read = ast_vga_config_read;    /* deep-trace: log config-space */
+    k->config_write = ast_vga_config_write;
     k->vendor_id = PCI_VENDOR_ID_ASPEED;   /* 0x1a03 */
     k->device_id = 0x2000;                 /* AST2000 "ASPEED Graphics Family" */
     k->class_id = PCI_CLASS_DISPLAY_VGA;
