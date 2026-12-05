@@ -38,6 +38,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(ASTVGAState, AST_VGA)
 
 /* AST MMIO register BAR: real AST2500 exposes a 128 KiB register aperture. */
 #define AST_VGA_MMIO_SIZE   0x20000
+/* Option-ROM (video BIOS): real AST cards carry a VBIOS; astkmd reads it in
+ * StartDevice. We present a minimal valid PCI expansion ROM so the ROM BAR
+ * sizes non-zero and the driver can read a signed image + the 0x0EF1 marker. */
+#define AST_VGA_ROM_SIZE    0x10000   /* ROM BAR aperture (64 KiB) */
+#define AST_VGA_ROM_IMG     512       /* valid image bytes (1 x 512 block) */
+#define AST_ROM_LOG_MAX     48        /* ROM read trace budget */
 /* Legacy VGA register window inside the MMIO BAR (offset == native port). */
 #define AST_VGA_IO_LO       0x3b0
 #define AST_VGA_IO_HI       0x3e0   /* exclusive */
@@ -53,6 +59,10 @@ struct ASTVGAState {
     uint16_t subdevice;   /* default 0x09a6      */
     uint8_t  revision;    /* default 0x02        */
     unsigned cfg_log;     /* PCI config-space trace line budget (deep-trace) */
+    bool optionrom;       /* present a VBIOS option-ROM BAR (default true) */
+    MemoryRegion rom;     /* option-ROM region on the ROM BAR */
+    unsigned rom_reads;   /* ROM read trace budget */
+    uint8_t rom_img[AST_VGA_ROM_IMG];   /* VBIOS stub, built in realize */
 };
 
 static const VMStateDescription vmstate_ast_vga = {
@@ -185,6 +195,88 @@ static void ast_vga_config_write(PCIDevice *d, uint32_t addr, uint32_t val,
     pci_default_write_config(d, addr, val, len);
 }
 
+/*
+ * Option-ROM (video BIOS) stub. The deep-trace showed the driver fully
+ * configures the device (BARs mapped, memory enabled) then Code-43s WITHOUT
+ * touching the MMIO BAR, while the ROM BAR sizes to 0 -- i.e. the device
+ * advertises no VBIOS. ASPEED's WDDM miniport reads the VBIOS in StartDevice,
+ * so present a minimal valid PCI expansion ROM: 0x55AA header, a safe retf
+ * init entry, and a PCIR data structure naming 1A03:2000 (display class), plus
+ * the 0x0EF1 soft-gate marker. Checksummed so the whole image sums to 0.
+ */
+static void ast_build_rom(ASTVGAState *s)
+{
+    uint8_t *r = s->rom_img;
+    unsigned i, sum = 0;
+
+    memset(r, 0, AST_VGA_ROM_IMG);
+    r[0x00] = 0x55; r[0x01] = 0xAA;   /* ROM signature */
+    r[0x02] = 0x01;                   /* image size: 1 x 512-byte block */
+    r[0x03] = 0xCB;                   /* init entry = retf (safe if executed) */
+    r[0x18] = 0x20; r[0x19] = 0x00;   /* pointer to PCIR structure (-> 0x20) */
+    r[0x1A] = 0xF1; r[0x1B] = 0x0E;   /* 0x0EF1 vendor soft-gate marker (LE) */
+
+    /* PCIR data structure at offset 0x20. */
+    r[0x20] = 'P'; r[0x21] = 'C'; r[0x22] = 'I'; r[0x23] = 'R';
+    r[0x24] = 0x03; r[0x25] = 0x1A;   /* vendor ID 0x1A03 (ASPEED) */
+    r[0x26] = 0x00; r[0x27] = 0x20;   /* device ID 0x2000           */
+    r[0x2A] = 0x18; r[0x2B] = 0x00;   /* PCIR struct length = 24     */
+    r[0x2C] = 0x00;                   /* PCIR revision               */
+    r[0x2D] = 0x00; r[0x2E] = 0x00; r[0x2F] = 0x03;  /* class: VGA display */
+    r[0x30] = 0x01; r[0x31] = 0x00;   /* image length = 1 block      */
+    r[0x34] = 0x00;                   /* code type = x86 PC-AT       */
+    r[0x35] = 0x80;                   /* indicator: last image       */
+
+    /* Checksum: image must sum to 0 (mod 256); fix up the final byte. */
+    for (i = 0; i < AST_VGA_ROM_IMG - 1; i++) {
+        sum += r[i];
+    }
+    r[AST_VGA_ROM_IMG - 1] = (uint8_t)(0u - sum);
+}
+
+static uint64_t ast_vga_rom_read(void *opaque, hwaddr addr, unsigned size)
+{
+    ASTVGAState *s = opaque;
+    uint64_t ret = 0;
+
+    for (unsigned i = 0; i < size; i++) {
+        hwaddr off = addr + i;
+        if (off < AST_VGA_ROM_IMG) {
+            ret |= (uint64_t)s->rom_img[off] << (8 * i);
+        }
+    }
+    if (s->trace && s->rom_reads < AST_ROM_LOG_MAX) {
+        fprintf(ast_fp(s), "[ast-vga] ROM-rd off=0x%05x sz=%u val=0x%0*" PRIx64 "\n",
+                (unsigned)addr, size, size * 2, ret);
+        fflush(ast_fp(s));
+        s->rom_reads++;
+    }
+    return ret;
+}
+
+static void ast_vga_rom_write(void *opaque, hwaddr addr, uint64_t val,
+                              unsigned size)
+{
+    /* Read-only ROM: ignore writes (log the attempt once). */
+    ASTVGAState *s = opaque;
+    if (s->trace && s->rom_reads < AST_ROM_LOG_MAX) {
+        fprintf(ast_fp(s), "[ast-vga] ROM-wr off=0x%05x sz=%u val=0x%0*" PRIx64
+                " (ignored)\n", (unsigned)addr, size, size * 2, val);
+        fflush(ast_fp(s));
+        s->rom_reads++;
+    }
+}
+
+static const MemoryRegionOps ast_vga_rom_ops = {
+    .read = ast_vga_rom_read,
+    .write = ast_vga_rom_write,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
 static void ast_vga_realize(PCIDevice *dev, Error **errp)
 {
     ASTVGAState *s = AST_VGA(dev);
@@ -210,6 +302,14 @@ static void ast_vga_realize(PCIDevice *dev, Error **errp)
                           "ast-vga.mmio", AST_VGA_MMIO_SIZE);
     pci_register_bar(dev, 1, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
 
+    /* ROM BAR: present a VBIOS so the driver's StartDevice can read it. */
+    if (s->optionrom) {
+        ast_build_rom(s);
+        memory_region_init_io(&s->rom, OBJECT(dev), &ast_vga_rom_ops, s,
+                              "ast-vga.rom", AST_VGA_ROM_SIZE);
+        pci_register_bar(dev, PCI_ROM_SLOT, 0, &s->rom);
+    }
+
     if (s->trace) {
         if (s->logpath && s->logpath[0]) {
             s->logfp = fopen(s->logpath, "a");  /* NULL on failure -> stderr */
@@ -220,9 +320,11 @@ static void ast_vga_realize(PCIDevice *dev, Error **errp)
          * issue), not on a register value. */
         fprintf(ast_fp(s),
                 "[ast-vga] realize id=1a03:2000 rev=0x%02x subsys=%04x:%04x "
-                "vgamem=%uMB bar1-mmio=0x%x trace=on features=cfgtrace\n",
+                "vgamem=%uMB bar1-mmio=0x%x optionrom=%s "
+                "trace=on features=cfgtrace+rom\n",
                 s->revision, s->subvendor, s->subdevice,
-                s->vga.vram_size_mb, AST_VGA_MMIO_SIZE);
+                s->vga.vram_size_mb, AST_VGA_MMIO_SIZE,
+                s->optionrom ? "on" : "off");
         fflush(ast_fp(s));
     }
 }
@@ -237,6 +339,7 @@ static void ast_vga_reset(DeviceState *dev)
 static const Property ast_vga_properties[] = {
     DEFINE_PROP_UINT32("vgamem_mb", ASTVGAState, vga.vram_size_mb, 16),
     DEFINE_PROP_BOOL("trace", ASTVGAState, trace, false),
+    DEFINE_PROP_BOOL("optionrom", ASTVGAState, optionrom, true),
     DEFINE_PROP_STRING("logfile", ASTVGAState, logpath),
     DEFINE_PROP_UINT16("subsys-vendor", ASTVGAState, subvendor, 0x1028),
     DEFINE_PROP_UINT16("subsys-id", ASTVGAState, subdevice, 0x09a6),
