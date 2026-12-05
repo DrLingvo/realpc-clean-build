@@ -47,6 +47,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(ASTVGAState, AST_VGA)
 /* Legacy VGA register window inside the MMIO BAR (offset == native port). */
 #define AST_VGA_IO_LO       0x3b0
 #define AST_VGA_IO_HI       0x3e0   /* exclusive */
+#define AST_VGA_IO_SIZE     (AST_VGA_IO_HI - AST_VGA_IO_LO)
+#define AST_PIO_LOG_MAX     400       /* legacy port-I/O trace budget */
 
 struct ASTVGAState {
     PCIDevice dev;
@@ -63,6 +65,8 @@ struct ASTVGAState {
     MemoryRegion rom;     /* option-ROM region on the ROM BAR */
     unsigned rom_reads;   /* ROM read trace budget */
     uint8_t rom_img[AST_VGA_ROM_IMG];   /* VBIOS stub, built in realize */
+    MemoryRegion pio;     /* overlay over legacy VGA ports to trace port-I/O */
+    unsigned pio_log;     /* legacy port-I/O trace budget */
 };
 
 static const VMStateDescription vmstate_ast_vga = {
@@ -277,6 +281,62 @@ static const MemoryRegionOps ast_vga_rom_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
+/*
+ * Legacy VGA port-I/O trace. The config-space path is exhausted (device is
+ * fully, correctly configured) yet the driver Code-43s without touching the
+ * MMIO register BAR. The one register path we could not yet see is legacy
+ * port-I/O (ports 0x3b0-0x3df) -- register init at offset 0x3C0 is a VGA port.
+ * This overlay sits at higher priority over the standard VGA ports, logs each
+ * access and forwards to the same vga_ioport_* handlers the core registered,
+ * so behaviour is unchanged. Input-status polling (0x3ba/0x3da) is forwarded
+ * but not logged, to keep the meaningful index/data accesses in the budget.
+ */
+static uint64_t ast_vga_pio_read(void *opaque, hwaddr addr, unsigned size)
+{
+    ASTVGAState *s = opaque;
+    uint32_t port = AST_VGA_IO_LO + (uint32_t)addr;
+    uint64_t ret = 0;
+
+    for (unsigned i = 0; i < size; i++) {
+        ret |= (uint64_t)(vga_ioport_read(&s->vga, port + i) & 0xff) << (8 * i);
+    }
+    if (s->trace && s->pio_log < AST_PIO_LOG_MAX &&
+        port != 0x3ba && port != 0x3da) {
+        fprintf(ast_fp(s), "[ast-vga] PIO-R port=0x%03x sz=%u val=0x%0*" PRIx64 "\n",
+                port, size, size * 2, ret);
+        fflush(ast_fp(s));
+        s->pio_log++;
+    }
+    return ret;
+}
+
+static void ast_vga_pio_write(void *opaque, hwaddr addr, uint64_t val,
+                              unsigned size)
+{
+    ASTVGAState *s = opaque;
+    uint32_t port = AST_VGA_IO_LO + (uint32_t)addr;
+
+    if (s->trace && s->pio_log < AST_PIO_LOG_MAX) {
+        fprintf(ast_fp(s), "[ast-vga] PIO-W port=0x%03x sz=%u val=0x%0*" PRIx64 "\n",
+                port, size, size * 2, val);
+        fflush(ast_fp(s));
+        s->pio_log++;
+    }
+    for (unsigned i = 0; i < size; i++) {
+        vga_ioport_write(&s->vga, port + i, (val >> (8 * i)) & 0xff);
+    }
+}
+
+static const MemoryRegionOps ast_vga_pio_ops = {
+    .read = ast_vga_pio_read,
+    .write = ast_vga_pio_write,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
 static void ast_vga_realize(PCIDevice *dev, Error **errp)
 {
     ASTVGAState *s = AST_VGA(dev);
@@ -307,6 +367,13 @@ static void ast_vga_realize(PCIDevice *dev, Error **errp)
                           "ast-vga.mmio", AST_VGA_MMIO_SIZE);
     pci_register_bar(dev, 1, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
 
+    /* Overlay the legacy VGA ports with a tracing region (higher priority),
+     * forwarding to the core handlers the above vga_init() registered. */
+    memory_region_init_io(&s->pio, OBJECT(dev), &ast_vga_pio_ops, s,
+                          "ast-vga.pio", AST_VGA_IO_SIZE);
+    memory_region_add_subregion_overlap(pci_address_space_io(dev),
+                                        AST_VGA_IO_LO, &s->pio, 10);
+
     /* ROM BAR: present a VBIOS so the driver's StartDevice can read it. */
     if (s->optionrom) {
         ast_build_rom(s);
@@ -326,7 +393,7 @@ static void ast_vga_realize(PCIDevice *dev, Error **errp)
         fprintf(ast_fp(s),
                 "[ast-vga] realize id=1a03:2000 rev=0x%02x subsys=%04x:%04x "
                 "vgamem=%uMB bar1-mmio=0x%x optionrom=%s "
-                "trace=on features=cfgtrace+rom+intx\n",
+                "trace=on features=cfgtrace+rom+intx+pio\n",
                 s->revision, s->subvendor, s->subdevice,
                 s->vga.vram_size_mb, AST_VGA_MMIO_SIZE,
                 s->optionrom ? "on" : "off");
