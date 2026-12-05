@@ -57,7 +57,7 @@ struct ASTVGAState {
     FILE *logfp;          /* opened in realize when trace + logpath set */
     uint16_t subvendor;   /* default Dell 0x1028 */
     uint16_t subdevice;   /* default 0x09a6      */
-    uint8_t  revision;    /* default 0x02        */
+    uint8_t  revision;    /* default 0x30 = AST2500 silicon rev */
     unsigned cfg_log;     /* PCI config-space trace line budget (deep-trace) */
     bool optionrom;       /* present a VBIOS option-ROM BAR (default true) */
     MemoryRegion rom;     /* option-ROM region on the ROM BAR */
@@ -294,6 +294,11 @@ static void ast_vga_realize(PCIDevice *dev, Error **errp)
     pci_set_word(&dev->config[PCI_SUBSYSTEM_VENDOR_ID], s->subvendor);
     pci_set_word(&dev->config[PCI_SUBSYSTEM_ID], s->subdevice);
 
+    /* Declare an interrupt (INTA). A real GPU always has one; DXGK refuses to
+     * start a display adapter with no interrupt resource, which Code-43s the
+     * driver before it ever maps the register BAR. We never assert it. */
+    pci_set_byte(&dev->config[PCI_INTERRUPT_PIN], 0x01);
+
     /* BAR0: linear framebuffer (prefetchable), as on real AST. */
     pci_register_bar(dev, 0, PCI_BASE_ADDRESS_MEM_PREFETCH, &vga->vram);
 
@@ -321,7 +326,7 @@ static void ast_vga_realize(PCIDevice *dev, Error **errp)
         fprintf(ast_fp(s),
                 "[ast-vga] realize id=1a03:2000 rev=0x%02x subsys=%04x:%04x "
                 "vgamem=%uMB bar1-mmio=0x%x optionrom=%s "
-                "trace=on features=cfgtrace+rom\n",
+                "trace=on features=cfgtrace+rom+intx\n",
                 s->revision, s->subvendor, s->subdevice,
                 s->vga.vram_size_mb, AST_VGA_MMIO_SIZE,
                 s->optionrom ? "on" : "off");
@@ -343,7 +348,7 @@ static const Property ast_vga_properties[] = {
     DEFINE_PROP_STRING("logfile", ASTVGAState, logpath),
     DEFINE_PROP_UINT16("subsys-vendor", ASTVGAState, subvendor, 0x1028),
     DEFINE_PROP_UINT16("subsys-id", ASTVGAState, subdevice, 0x09a6),
-    DEFINE_PROP_UINT8("revision", ASTVGAState, revision, 0x02),
+    DEFINE_PROP_UINT8("revision", ASTVGAState, revision, 0x30),
 };
 
 static void ast_vga_class_init(ObjectClass *klass, const void *data)
