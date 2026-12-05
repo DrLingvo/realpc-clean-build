@@ -48,7 +48,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(ASTVGAState, AST_VGA)
 #define AST_VGA_IO_LO       0x3b0
 #define AST_VGA_IO_HI       0x3e0   /* exclusive */
 #define AST_VGA_IO_SIZE     (AST_VGA_IO_HI - AST_VGA_IO_LO)
-#define AST_PIO_LOG_MAX     400       /* legacy port-I/O trace budget */
+#define AST_REG_LOG_MAX     6000      /* register-trace budget (PIO + MMIO window) */
 
 struct ASTVGAState {
     PCIDevice dev;
@@ -66,7 +66,8 @@ struct ASTVGAState {
     unsigned rom_reads;   /* ROM read trace budget */
     uint8_t rom_img[AST_VGA_ROM_IMG];   /* VBIOS stub, built in realize */
     MemoryRegion pio;     /* overlay over legacy VGA ports to trace port-I/O */
-    unsigned pio_log;     /* legacy port-I/O trace budget */
+    unsigned reg_log;     /* register-trace budget (shared PIO + MMIO window) */
+    bool dac_noted;       /* collapsed the DAC-palette/status spam to one line */
 };
 
 static const VMStateDescription vmstate_ast_vga = {
@@ -92,13 +93,74 @@ static FILE *ast_fp(ASTVGAState *s)
     return s->logfp ? s->logfp : stderr;
 }
 
-static void ast_log(ASTVGAState *s, const char *dir, hwaddr off,
-                    unsigned size, uint64_t val, bool mapped)
+/* Name a legacy VGA port and, for the index/data pairs, the current index the
+ * core has latched -- so the trace reads "CRTC[0x81]=.." instead of a bare
+ * port number. *idx is the register index for data ports, else -1. */
+static const char *ast_vga_regname(ASTVGAState *s, uint32_t port, int *idx)
 {
-    FILE *fp = ast_fp(s);
-    fprintf(fp, "[ast-vga] %s off=0x%05x sz=%u val=0x%0*" PRIx64 "%s\n",
-            dir, (unsigned)off, size, size * 2, val, mapped ? "" : " (unmapped)");
-    fflush(fp);
+    *idx = -1;
+    switch (port) {
+    case 0x3c4: return "SEQ.idx";
+    case 0x3c5: *idx = s->vga.sr_index; return "SEQ";
+    case 0x3ce: return "GR.idx";
+    case 0x3cf: *idx = s->vga.gr_index; return "GR";
+    case 0x3b4: case 0x3d4: return "CRTC.idx";
+    case 0x3b5: case 0x3d5: *idx = s->vga.cr_index; return "CRTC";
+    case 0x3c0: return "ATTR";
+    case 0x3c2: return "MISC.w";
+    case 0x3cc: return "MISC.r";
+    case 0x3c6: return "DACMASK";
+    case 0x3c7: return "DAC.rdidx";
+    case 0x3c8: return "DAC.wridx";
+    case 0x3c9: return "DAC.data";
+    case 0x3ba: case 0x3da: return "STATUS";
+    default:    return "port";
+    }
+}
+
+/* Log one access to the legacy VGA register window (used by both the PIO
+ * overlay and the BAR1 MMIO mirror). Bulk DAC-palette and status-polling
+ * traffic is collapsed to a single note so it cannot crowd out the SEQ/CRTC/
+ * extended-register accesses (and reads) where the driver actually decides. */
+static void ast_reg_log(ASTVGAState *s, const char *bus, const char *rw,
+                        uint32_t port, uint64_t val, unsigned size)
+{
+    int idx;
+    const char *name;
+
+    if (port == 0x3c8 || port == 0x3c9 || port == 0x3ba || port == 0x3da) {
+        if (!s->dac_noted) {
+            fprintf(ast_fp(s),
+                    "[ast-vga] (DAC-palette / status traffic suppressed)\n");
+            fflush(ast_fp(s));
+            s->dac_noted = true;
+        }
+        return;
+    }
+    if (s->reg_log >= AST_REG_LOG_MAX) {
+        return;
+    }
+    name = ast_vga_regname(s, port, &idx);
+    if (idx >= 0) {
+        fprintf(ast_fp(s), "[ast-vga] %s-%s %s[0x%02x]=0x%0*" PRIx64 "\n",
+                bus, rw, name, idx, size * 2, val);
+    } else {
+        fprintf(ast_fp(s), "[ast-vga] %s-%s %s(0x%03x)=0x%0*" PRIx64 "\n",
+                bus, rw, name, port, size * 2, val);
+    }
+    fflush(ast_fp(s));
+    s->reg_log++;
+}
+
+/* Full log for a BAR1 MMIO access OUTSIDE the legacy VGA window: these are the
+ * AST-specific registers (2D engine / SCU / straps) -- rare and important, so
+ * never suppressed or budgeted. */
+static void ast_mmio_log(ASTVGAState *s, const char *rw, hwaddr off,
+                         unsigned size, uint64_t val)
+{
+    fprintf(ast_fp(s), "[ast-vga] MMIO-%s off=0x%05x sz=%u val=0x%0*" PRIx64 "\n",
+            rw, (unsigned)off, size, size * 2, val);
+    fflush(ast_fp(s));
 }
 
 static uint64_t ast_vga_mmio_read(void *opaque, hwaddr addr, unsigned size)
@@ -111,9 +173,11 @@ static uint64_t ast_vga_mmio_read(void *opaque, hwaddr addr, unsigned size)
         for (unsigned i = 0; i < size; i++) {
             ret |= (uint64_t)(vga_ioport_read(&s->vga, addr + i) & 0xff) << (8 * i);
         }
-    }
-    if (s->trace) {
-        ast_log(s, "R", addr, size, ret, ast_is_vga_port(addr));
+        if (s->trace) {
+            ast_reg_log(s, "MMIO", "R", (uint32_t)addr, ret, size);
+        }
+    } else if (s->trace) {
+        ast_mmio_log(s, "R", addr, size, ret);
     }
     return ret;
 }
@@ -123,15 +187,17 @@ static void ast_vga_mmio_write(void *opaque, hwaddr addr, uint64_t val,
 {
     ASTVGAState *s = opaque;
 
-    if (s->trace) {
-        ast_log(s, "W", addr, size, val, ast_is_vga_port(addr));
-    }
     if (ast_is_vga_port(addr)) {
+        if (s->trace) {
+            ast_reg_log(s, "MMIO", "W", (uint32_t)addr, val, size);
+        }
         for (unsigned i = 0; i < size; i++) {
             vga_ioport_write(&s->vga, addr + i, (val >> (8 * i)) & 0xff);
         }
+    } else if (s->trace) {
+        /* Non-VGA offsets (2D engine / SCU / straps): logged, ignored in T1. */
+        ast_mmio_log(s, "W", addr, size, val);
     }
-    /* Non-VGA offsets (2D engine / straps) are logged and ignored in T1. */
 }
 
 static const MemoryRegionOps ast_vga_mmio_ops = {
@@ -300,12 +366,8 @@ static uint64_t ast_vga_pio_read(void *opaque, hwaddr addr, unsigned size)
     for (unsigned i = 0; i < size; i++) {
         ret |= (uint64_t)(vga_ioport_read(&s->vga, port + i) & 0xff) << (8 * i);
     }
-    if (s->trace && s->pio_log < AST_PIO_LOG_MAX &&
-        port != 0x3ba && port != 0x3da) {
-        fprintf(ast_fp(s), "[ast-vga] PIO-R port=0x%03x sz=%u val=0x%0*" PRIx64 "\n",
-                port, size, size * 2, ret);
-        fflush(ast_fp(s));
-        s->pio_log++;
+    if (s->trace) {
+        ast_reg_log(s, "PIO", "R", port, ret, size);
     }
     return ret;
 }
@@ -316,11 +378,8 @@ static void ast_vga_pio_write(void *opaque, hwaddr addr, uint64_t val,
     ASTVGAState *s = opaque;
     uint32_t port = AST_VGA_IO_LO + (uint32_t)addr;
 
-    if (s->trace && s->pio_log < AST_PIO_LOG_MAX) {
-        fprintf(ast_fp(s), "[ast-vga] PIO-W port=0x%03x sz=%u val=0x%0*" PRIx64 "\n",
-                port, size, size * 2, val);
-        fflush(ast_fp(s));
-        s->pio_log++;
+    if (s->trace) {
+        ast_reg_log(s, "PIO", "W", port, val, size);
     }
     for (unsigned i = 0; i < size; i++) {
         vga_ioport_write(&s->vga, port + i, (val >> (8 * i)) & 0xff);
@@ -393,7 +452,7 @@ static void ast_vga_realize(PCIDevice *dev, Error **errp)
         fprintf(ast_fp(s),
                 "[ast-vga] realize id=1a03:2000 rev=0x%02x subsys=%04x:%04x "
                 "vgamem=%uMB bar1-mmio=0x%x optionrom=%s "
-                "trace=on features=cfgtrace+rom+intx+pio\n",
+                "trace=on features=cfgtrace+rom+intx+regtrace+straps\n",
                 s->revision, s->subvendor, s->subdevice,
                 s->vga.vram_size_mb, AST_VGA_MMIO_SIZE,
                 s->optionrom ? "on" : "off");
@@ -405,7 +464,19 @@ static void ast_vga_reset(DeviceState *dev)
 {
     ASTVGAState *s = AST_VGA(PCI_DEVICE(dev));
     vga_common_reset(&s->vga);
-    /* T2: seed AST-extended CRTC strap registers here once the trace names them. */
+    /* T2 (first pass): seed AST-extended CRTC straps so the driver's chip-
+     * detection reads return sane, non-zero values instead of 0. The VGA core
+     * stores extended CRTC indices (>=0x80) in cr[] and returns what we seed
+     * until the guest writes them. These are best-guess AST2500 values; the
+     * register trace confirms exactly which indices the driver reads and what
+     * it expects, so they are easy to correct. Standard VGA ignores cr[>=0x80].
+     */
+    s->vga.cr[0x80] = 0xA8;   /* extended-register lock: "unlocked" key value */
+    s->vga.cr[0x99] = 0x02;   /* VRAM-size strap (guess: ~16 MB)              */
+    s->vga.cr[0x9a] = 0x02;
+    s->vga.cr[0xaa] = 0x30;   /* silicon-revision scratch = AST2500           */
+    s->vga.cr[0xd0] = 0x01;   /* VGA/chip scratch: non-zero = present         */
+    s->vga.cr[0xd1] = 0x01;
 }
 
 static const Property ast_vga_properties[] = {
