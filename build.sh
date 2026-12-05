@@ -97,6 +97,9 @@ log "Applying anti-detection edits to QEMU"
     cp "$KIT/qemu/vmvga/hw/display/include/"* hw/display/include/
     cp "$KIT/qemu/vmvga/hw/i386/vmport.c" hw/i386/vmport.c
     cp "$KIT/qemu/vmvga/hw/i386/vmport-vmvga.h" hw/i386/
+    # Build C: rebrand the vmvga PCI identity to a non-VMware GPU (config.env VMVGA_* values,
+    # exported above). The guest's rebranded vm3d driver must match these IDs.
+    if [ "${VMVGA_REBRAND:-0}" = 1 ]; then bash "$KIT/qemu/strong-vmvga-ids.sh"; fi
     # The sub-files (_3d, _3d_state, _gmr, _vgpu9/10/11, _dxvk, _dxvk_wsi) are #included
     # into vmware_vga.c as a single translation unit, so meson compiles ONLY vmware_vga.c
     # (already listed under CONFIG_VMWARE_VGA). No meson change -- adding them as separate

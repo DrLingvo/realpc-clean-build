@@ -1,0 +1,73 @@
+#!/bin/bash
+# rebrand-vm3d.sh - produce a rebranded copy of the VMware vm3d (SVGA 3D) WDDM driver so it binds
+# to the rebranded vmvga PCI identity and shows a non-VMware card name in the guest.
+#
+# It edits the INF's hardware IDs and the Device Manager name/vendor strings, and DROPS the
+# catalog (vm3d.cat). An INF whose catalog no longer matches is an unsigned driver: it installs
+# and loads ONLY with DSE off (the --dse / patched kvm.ko). The binaries keep their vm3d* names
+# (a residual on-disk tell); this build rebrands the PCI identity and the visible card name only.
+#
+# usage:
+#   VMVGA_VENDOR_ID=0x1002 VMVGA_DEVICE_ID=0x7777 \
+#   VMVGA_SUBSYS_VENDOR=0x1028 VMVGA_SUBSYS_DEVICE=0x7777 \
+#   VMVGA_BRAND_NAME="AMD Radeon(TM) Graphics" VMVGA_BRAND_VENDOR="Advanced Micro Devices, Inc." \
+#     tools/rebrand-vm3d.sh <extracted-vm3d-dir> <output-dir>
+#
+# Version: 1.0.0
+set -euo pipefail
+
+src=${1:?source vm3d dir}; out=${2:?output dir}
+: "${VMVGA_VENDOR_ID:?}" "${VMVGA_DEVICE_ID:?}" "${VMVGA_SUBSYS_VENDOR:?}" "${VMVGA_SUBSYS_DEVICE:?}"
+: "${VMVGA_BRAND_NAME:?}" "${VMVGA_BRAND_VENDOR:?}"
+[ -f "$src/vm3d.inf" ] || { echo "rebrand-vm3d.sh ERROR: $src/vm3d.inf not found" >&2; exit 1; }
+
+# 0x1002 -> 1002 (4 hex, upper-case) for Windows hardware IDs.
+h4(){ printf '%04X' "$(( $1 ))"; }
+VEN=$(h4 "$VMVGA_VENDOR_ID"); DEV=$(h4 "$VMVGA_DEVICE_ID")
+SVEN=$(h4 "$VMVGA_SUBSYS_VENDOR"); SDEV=$(h4 "$VMVGA_SUBSYS_DEVICE")
+SUBSYS="${SDEV}${SVEN}"                      # hardware-ID SUBSYS is <device><vendor>
+
+rm -rf "$out"; mkdir -p "$out"
+# Copy every driver file EXCEPT the catalog (it would no longer match the edited INF) and any
+# .cab wrapper left over from extraction.
+find "$src" -maxdepth 1 -type f ! -iname '*.cat' ! -iname '*.cab' -exec cp {} "$out/" \;
+inf="$out/vm3d.inf"
+
+# Edit the INF with literal (not regex) replacements -- hardware IDs contain '&', which sed would
+# mis-expand. New hardware ID keeps the exact VEN&DEV&SUBSYS&REV plus a looser VEN&DEV fallback.
+VEN="$VEN" DEV="$DEV" SUBSYS="$SUBSYS" NAME="$VMVGA_BRAND_NAME" VENDOR="$VMVGA_BRAND_VENDOR" \
+python3 -I - "$inf" <<'PY'
+import os, sys
+p = sys.argv[1]
+t = open(p, encoding="latin-1").read()
+ven, dev, subsys = os.environ["VEN"], os.environ["DEV"], os.environ["SUBSYS"]
+old = r"PCI\VEN_15AD&DEV_0405&SUBSYS_040515AD&REV_00"
+new = (r"PCI\VEN_%s&DEV_%s&SUBSYS_%s&REV_00, PCI\VEN_%s&DEV_%s"
+       % (ven, dev, subsys, ven, dev))
+if old not in t:
+    sys.exit("rebrand-vm3d.sh ERROR: VMware hardware ID not found in INF")
+t = t.replace(old, new)
+t = t.replace('SVGA = "VMware SVGA 3D"', 'SVGA = "%s"' % os.environ["NAME"])
+t = t.replace('CompanyName = "Broadcom Inc."', 'CompanyName = "%s"' % os.environ["VENDOR"])
+t = t.replace('DiskID = "VMware Tools"', 'DiskID = "%s Installation Disk"' % os.environ["VENDOR"])
+# Cosmetic comment cleanups (ASCII-only substrings, no structural sections touched).
+t = t.replace("VMware SVGA 3D Accelerator setup file", "Display adapter setup file")
+t = t.replace("Broadcom. All Rights Reserved.", "%s All Rights Reserved." % os.environ["VENDOR"])
+t = t.replace('The term "Broadcom" refers to Broadcom Inc and/or its subsidiaries.',
+              "Rebranded display adapter driver.")
+t = "".join(l for l in t.splitlines(keepends=True) if not l.lstrip().startswith("CatalogFile"))
+open(p, "w", encoding="latin-1").write(t)
+PY
+
+# Verify the rebrand took: new PCI id present, VMware PCI id gone, catalog gone, and the
+# user-visible card name rebranded.
+grep -q "VEN_${VEN}&DEV_${DEV}" "$inf" || { echo "rebrand-vm3d.sh ERROR: new hardware ID not written" >&2; exit 1; }
+! grep -q 'VEN_15AD&DEV_0405' "$inf" || { echo "rebrand-vm3d.sh ERROR: VMware hardware ID still present" >&2; exit 1; }
+! grep -q '^CatalogFile' "$inf" || { echo "rebrand-vm3d.sh ERROR: CatalogFile still present" >&2; exit 1; }
+! grep -q 'SVGA = "VMware' "$inf" || { echo "rebrand-vm3d.sh ERROR: visible name still VMware" >&2; exit 1; }
+
+echo "rebrand-vm3d.sh: wrote $out (PCI\\VEN_${VEN}&DEV_${DEV}&SUBSYS_${SUBSYS}, name \"${VMVGA_BRAND_NAME}\", unsigned/no-catalog)"
+# Residual internal references (INF section names like [VMware...], and the on-disk vm3d* file
+# names) are NOT user-visible and are not read by vmaware; report them for transparency.
+resid=$(grep -icE 'vmware|broadcom' "$inf" || true)
+echo "rebrand-vm3d.sh: note: $resid residual internal VMware/Broadcom references remain in the INF (section names / comments; not shown in Device Manager)."
