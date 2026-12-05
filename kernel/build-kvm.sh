@@ -164,6 +164,11 @@ fi
 # --- apply the open anti-detection edits -----------------------------------------------
 python3 -I "$here/kvm-antidetect.py" arch/x86/kvm/x86.c
 
+# realpc Build B: per-VM DSE write-zero (locate + zero CI!g_CiOptions). Always compiled in;
+# inert unless a VM carries the realpc-dse marker. Must run after kvm-antidetect.py (it anchors
+# on functions that script also touches). See kernel/kvm-dse.py.
+python3 -I "$here/kvm-dse.py" arch/x86/kvm/x86.c
+
 # Optional, experimental: CPUID VM-exit jitter (off by default). Even when built in it stays
 # inert until an operator sets the realpc_cpuid_jitter module parameter. See
 # tests/timing_tests/jitter_report.py for exactly what it defeats (naive low-variance

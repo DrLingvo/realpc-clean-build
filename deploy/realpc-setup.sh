@@ -42,6 +42,9 @@ CFG_HOST_SENSORS=1                        # configvm: 1 = expose host thermal/RA
 CFG_PMU=1                                 # configvm: 1 = expose the vPMU; 0 = off
 CFG_CLOAK=0                               # configvm: 1 = mark this VM for the patched kvm.ko (cloak); 0 = off.
                                           # Default 0: opt-in per-VM anti-detect. The --cloak flag sets 1.
+CFG_DSE=0                                 # configvm: 1 = mark this VM for the patched kvm.ko DSE write-zero
+                                          # (zeroes CI!g_CiOptions so an unsigned driver loads). --dse sets 1.
+                                          # Needs strong mode (patched kvm.ko) AND HVCI OFF in the guest.
 CFG_AST_VGA=0                             # configvm: 1 = attach the ast-vga display device to this VM as a
                                           # realpc-managed args.d fragment (cloak/skin preserved). --ast-vga
                                           # sets 1; --ast-vga-trace sets 1 and enables MMIO tracing.
@@ -72,7 +75,7 @@ CFG_SOURCE_ASSET="SOURCE-COMMIT"
 
 set -uo pipefail
 
-SCRIPT_VERSION="1.15.0"  # shown at startup; bump on every change to this script
+SCRIPT_VERSION="1.16.0"  # shown at startup; bump on every change to this script
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SELF_NAME%.*}"
@@ -81,7 +84,7 @@ REPO="$CFG_REPO"; MODE="$CFG_MODE"; RELEASE="$CFG_RELEASE"; WORKDIR="$CFG_WORKDI
 DOWNLOAD="$CFG_DOWNLOAD"; LOG="$CFG_LOG"; LOGFILE="$CFG_LOGFILE"; VMID="$CFG_VMID"
 YES="$CFG_YES"; CPU_MODEL=""; HOST_SOCKET=""; KSRC="$CFG_KSRC"; KVM_BUILD="$CFG_KVM_BUILD"
 SKIP_DISK_SIZE="$CFG_SKIP_DISK_SIZE"; ALLOW_FOREIGN_PKG="$CFG_ALLOW_FOREIGN_PKG"
-HOST_SENSORS="$CFG_HOST_SENSORS"; PMU_ON="$CFG_PMU"; CLOAK="$CFG_CLOAK"; CPU_PM="$CFG_CPU_PM"; SKIN="$CFG_SKIN"
+HOST_SENSORS="$CFG_HOST_SENSORS"; PMU_ON="$CFG_PMU"; CLOAK="$CFG_CLOAK"; DSE="$CFG_DSE"; CPU_PM="$CFG_CPU_PM"; SKIN="$CFG_SKIN"
 AST_VGA="$CFG_AST_VGA"; AST_VGA_TRACE="$CFG_AST_VGA_TRACE"; VMVGA="$CFG_VMVGA"
 STRONG_REBOOT_REQUIRED=0   # set when kvm.ko was staged (kvm held by kvmgt/other) and needs a reboot
 AFFINITY="$CFG_AFFINITY"; HUGEPAGES="$CFG_HUGEPAGES"
@@ -103,6 +106,8 @@ Options:
   --cpu-model NAME  Override the CPU model written by configvm
   --cloak           configvm: mark this VM for the patched kvm.ko (per-VM anti-detect; needs
                     strong mode). Closes KVM/hypervisor interception on this VM only.
+  --dse             configvm: mark this VM for the patched kvm.ko DSE write-zero (zeroes
+                    CI!g_CiOptions so an unsigned driver loads). Needs strong mode + HVCI OFF.
   --ast-vga         configvm: attach the ast-vga display device to this VM (managed args.d
                     fragment; coexists with cloak/skin, no manual -args editing).
   --ast-vga-trace   configvm: like --ast-vga but with trace=on (logs MMIO register access to
@@ -151,6 +156,7 @@ while [[ $# -gt 0 ]]; do
     --socket) HOST_SOCKET="${2:?missing value for --socket}"; shift 2 ;;
     --cpu-model) CPU_MODEL="${2:?missing value for --cpu-model}"; shift 2 ;;
     --cloak) CLOAK=1; shift ;;
+    --dse) DSE=1; shift ;;
     --ast-vga) AST_VGA=1; shift ;;
     --ast-vga-trace) AST_VGA=1; AST_VGA_TRACE=1; shift ;;
     --vmvga) VMVGA=1; shift ;;
@@ -1074,7 +1080,7 @@ generate_host_profile(){
   fi
   python3 "$tools_dir/gen-profile.py" --cpu-source host --host-vendor "$(cpu_vendor)" \
     --vmid "$id" --seed "$id" --out "$profile_dir" \
-    --host-sensors "$HOST_SENSORS" --pmu "$PMU_ON" --cloak "$CLOAK" --cpu-pm "$CPU_PM" \
+    --host-sensors "$HOST_SENSORS" --pmu "$PMU_ON" --cloak "$CLOAK" --realpc-dse "$DSE" --cpu-pm "$CPU_PM" \
     "${socket_opts[@]}" "${skin_opts[@]}" >/dev/null
 }
 
@@ -1129,7 +1135,7 @@ PY
   # when the saved profile's tools_version matches, otherwise a stale profile.args is reused and
   # the requested skin/cloak is silently dropped.
   local force_regen=0
-  [[ -n "$SKIN" || "$CLOAK" == 1 || -n "$HOST_SOCKET" || -n "$CPU_MODEL" || "$CPU_PM" == 1 ]] && force_regen=1
+  [[ -n "$SKIN" || "$CLOAK" == 1 || "$DSE" == 1 || -n "$HOST_SOCKET" || -n "$CPU_MODEL" || "$CPU_PM" == 1 ]] && force_regen=1
   if [[ "$force_regen" == 1 || ! -f "$profile_dir/profile.json" || "$have_ver" != "$want_ver" ]]; then
     [[ -f "$profile_dir/profile.json" && "$force_regen" != 1 ]] && \
       info "VM profile built by gen-profile ${have_ver:-<unknown>}; tools are ${want_ver:-<unknown>} — regenerating."
@@ -1179,6 +1185,20 @@ PY
     mkdir -p "$vmvga_dir" || die "Cannot create host-tools args dir $vmvga_dir"
     printf -- '-device vmvga\n' > "$vmvga_dir/61-vmvga.args" || die "Cannot write vmvga fragment"
     ok "vmvga attached via managed fragment $vmvga_dir/61-vmvga.args (2D, vmport off)"
+  fi
+  # DSE write-zero opt-in (realpc-dse=on, emitted on the -cpu line by gen-profile). The marker
+  # is inert unless the LOADED kvm.ko is our patched one; and under HVCI the zero is a no-op
+  # (enforcement is in securekernel/VTL1). Report both so a NO-GO is never mistaken for a bug.
+  if [[ "$DSE" == 1 ]]; then
+    if loaded_mod_is_ours; then
+      ok "DSE: VM $VMID marked (realpc-dse=on) and the LOADED kvm.ko is patched -- DSE write-zero ARMED"
+    elif mod_is_ours; then
+      err "DSE: VM $VMID marked but the LOADED module is stock -- DSE OFF. Reboot the host (staged install), then recheck."
+    else
+      err "DSE: VM $VMID marked realpc-dse=on but kvm.ko is stock -- DSE OFF. Install: --mode strong"
+    fi
+    warn "DSE requires HVCI/Memory Integrity OFF in the guest (else the zero is a no-op in VTL0)."
+    info "After the guest boots, watch host dmesg for 'realpc-dse:' lines (ntoskrnl base, g_CiOptions -> 0)."
   fi
   local rendered; rendered=$(mktemp "$WORKDIR/.bak/${VMID}.rendered.XXXXXX")
   python3 "$tools_dir/vm-config.py" --config "$conf" --profile "$profile_dir/profile.json" \

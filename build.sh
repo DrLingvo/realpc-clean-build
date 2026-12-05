@@ -111,6 +111,9 @@ log "Applying anti-detection edits to QEMU"
   fi
   # Per-VM anti-detection opt-in (realpc-cloak). Always available; activated per VM via -cpu.
   bash "$KIT/qemu/realpc-cloak.sh"
+  # Per-VM DSE write-zero opt-in (realpc-dse). Must run after realpc-cloak.sh (anchors on the
+  # field/property it adds). Always available; activated per VM via -cpu realpc-dse=on.
+  bash "$KIT/qemu/realpc-dse.sh"
   if [ "$IGD_LPC_HACK" = 1 ]; then
     grep -q '!object_dynamic_cast(OBJECT(lpc_bridge)' hw/vfio/igd.c
     sed -i 's/!object_dynamic_cast(OBJECT(lpc_bridge)/object_dynamic_cast(OBJECT(lpc_bridge)/' hw/vfio/igd.c
@@ -152,6 +155,11 @@ fi
 flags="$WORK/pve-qemu/debian/recognized-CPUID-flags-x86_64"
 grep -qx realpc-cloak "$flags" || sed -i '/^rdtscp$/a realpc-cloak' "$flags"
 grep -qx realpc-cloak "$flags" || { echo "could not register realpc-cloak in $flags" >&2; exit 1; }
+
+# The realpc-dse -cpu property is the next new entry; QEMU emits it right after realpc-cloak
+# (alphabetical), so insert it there to keep the packaging diff order-exact.
+grep -qx realpc-dse "$flags" || sed -i '/^realpc-cloak$/a realpc-dse' "$flags"
+grep -qx realpc-dse "$flags" || { echo "could not register realpc-dse in $flags" >&2; exit 1; }
 
 log "Building pve-qemu-kvm"
 make -C "$WORK/pve-qemu" deb

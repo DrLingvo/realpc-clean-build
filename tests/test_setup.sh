@@ -659,6 +659,11 @@ int kvm_emulate_hypercall(struct kvm_vcpu *vcpu) { return 0; }
 static int emulator_fix_hypercall(struct x86_emulate_ctxt *ctxt) { return 0; }
 void kvm_arch_destroy_vm(struct kvm *kvm) { }
 int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info) { return 0; }
+static int kvm_vcpu_do_singlestep(struct kvm_vcpu *vcpu)
+{
+	kvm_queue_exception_p(vcpu, DB_VECTOR, DR6_BS);
+	return 1;
+}
 C
 cat > "$kdir/cpuid.c" <<'C'
 void kvm_vcpu_after_set_cpuid(struct kvm_vcpu *vcpu)
@@ -669,6 +674,7 @@ void kvm_vcpu_after_set_cpuid(struct kvm_vcpu *vcpu)
 	memset(vcpu->arch.cpu_caps, 0, sizeof(vcpu->arch.cpu_caps));
 	kvm_update_cpuid_runtime(vcpu);
 }
+int kvm_emulate_cpuid(struct kvm_vcpu *vcpu) { return 0; }
 C
 python3 "$ROOT/kernel/kvm-antidetect.py" "$kdir/x86.c" >/dev/null
 python3 "$ROOT/kernel/kvm-antidetect.py" "$kdir/x86.c" >/dev/null
@@ -679,6 +685,18 @@ grep -q 'best = kvm_find_cpuid_entry(vcpu, 1)' "$kdir/cpuid.c"
 grep -q 'ecx &= ~BIT(31)' "$kdir/cpuid.c"
 [[ $(grep -c 'realpc_cloak_marker' "$kdir/cpuid.c") == 1 ]]
 echo "kernel build/injector tests: PASS"
+
+# Build B DSE write-zero injector (runs after kvm-antidetect.py, as build-kvm.sh does).
+python3 "$ROOT/kernel/kvm-dse.py" "$kdir/x86.c" >/dev/null
+python3 "$ROOT/kernel/kvm-dse.py" "$kdir/x86.c" >/dev/null   # idempotent
+grep -q 'realpc_dse_vms' "$kdir/x86.c"
+grep -q 'realpc_clear_dse(kvm)' "$kdir/x86.c"
+grep -q 'realpc_dse_tick(struct kvm_vcpu \*vcpu)' "$kdir/x86.c"
+grep -q 'realpc_dse_marker' "$kdir/cpuid.c"
+grep -q 'realpc_dse_tick(vcpu)' "$kdir/cpuid.c"
+[[ $(grep -c 'realpc_dse_marker' "$kdir/cpuid.c") == 1 ]]
+[[ $(grep -c 'realpc_clear_dse(kvm);' "$kdir/x86.c") == 1 ]]
+echo "kernel DSE injector tests: PASS"
 
 # host-tools contract v1: locking, ordered fragments, vGPU preservation,
 # idempotence, snapshot safety, normal VGA, and hash-aware rollback.

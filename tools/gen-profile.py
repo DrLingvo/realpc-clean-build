@@ -432,7 +432,7 @@ def detect_host_caches():
 
 def gen(platform, kind, host_sensors, pmu=True, tsc_pin=False, host_vendor="unknown",
         cpu_source="host", host_cpu_model=None, cpu_model=None, chipset_map=None, cloak=False,
-        cpu_pm=False, skin=None):
+        dse=False, cpu_pm=False, skin=None):
     p = PLATFORMS[platform]
     if host_vendor != "unknown" and host_vendor != platform_vendor(platform):
         raise ValueError(f"platform {platform} does not match {host_vendor} host CPU")
@@ -575,6 +575,10 @@ def gen(platform, kind, host_sensors, pmu=True, tsc_pin=False, host_vendor="unkn
     # to VMs carrying this marker, so a host with the module loaded leaves normal VMs untouched.
     if cloak:
         cpu_opts.append("realpc-cloak=on")
+    # realpc-dse: the per-VM DSE write-zero opt-in. The patched kvm.ko locates and zeroes
+    # CI!g_CiOptions for VMs carrying this marker only. Requires HVCI OFF in the guest.
+    if dse:
+        cpu_opts.append("realpc-dse=on")
     # Per-VM ACPI OEM: a skin sets x-oem-id / x-oem-table-id on this VM's -machine only, so each
     # skinned VM carries its donor's OEM without a rebuild and other VMs keep the house default.
     # The value must be the exact ACPI bytes (space-padded): QEMU strncpy()s it as given. Single-
@@ -668,6 +672,9 @@ def main():
     ap.add_argument("--cloak", type=int, choices=[0, 1], default=0,
                     help="emit the realpc-cloak marker so the patched kvm.ko cloaks only this VM "
                          "(default 0: cloak=on currently bootloops Windows, so it is opt-in)")
+    ap.add_argument("--realpc-dse", type=int, choices=[0, 1], default=0,
+                    help="emit the realpc-dse marker so the patched kvm.ko zeroes CI!g_CiOptions "
+                         "(DSE off) for this VM only (default 0; requires HVCI OFF in the guest)")
     ap.add_argument("--skin", help="hardware-skin JSON (realpc-skin-collect.py output); applies a "
                                    "real donor machine's SMBIOS identity and ACPI OEM per VM. "
                                    "The guest CPU stays the real host CPU (Strong-real).")
@@ -732,7 +739,7 @@ def main():
         platform, a.kind, a.host_sensors, pmu=bool(a.pmu), tsc_pin=bool(a.tsc_pin),
         host_vendor=host_vendor, cpu_source=a.cpu_source,
         host_cpu_model=host_cpu_model, cpu_model=a.cpu_model, chipset_map=chipset_map,
-        cloak=bool(a.cloak), cpu_pm=bool(a.cpu_pm), skin=skin)
+        cloak=bool(a.cloak), dse=bool(a.realpc_dse), cpu_pm=bool(a.cpu_pm), skin=skin)
 
     import os
     os.makedirs(a.out, exist_ok=True)
