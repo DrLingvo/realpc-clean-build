@@ -97,8 +97,10 @@ log "Applying anti-detection edits to QEMU"
     cp "$KIT/qemu/vmvga/hw/display/include/"* hw/display/include/
     cp "$KIT/qemu/vmvga/hw/i386/vmport.c" hw/i386/vmport.c
     cp "$KIT/qemu/vmvga/hw/i386/vmport-vmvga.h" hw/i386/
-    grep -q "vmware_vga_3d.c" hw/display/meson.build || \
-      sed -i "s@files('vmware_vga.c')@files('vmware_vga.c', 'vmware_vga_3d.c', 'vmware_vga_3d_state.c', 'vmware_vga_gmr.c', 'vmware_vga_vgpu9.c', 'vmware_vga_vgpu10.c', 'vmware_vga_vgpu11.c', 'vmware_vga_dxvk.c', 'vmware_vga_dxvk_wsi.c')@" hw/display/meson.build
+    # The sub-files (_3d, _3d_state, _gmr, _vgpu9/10/11, _dxvk, _dxvk_wsi) are #included
+    # into vmware_vga.c as a single translation unit, so meson compiles ONLY vmware_vga.c
+    # (already listed under CONFIG_VMWARE_VGA). No meson change -- adding them as separate
+    # objects breaks the build (they have no osdep.h of their own).
   fi
   if [ "$STRONG_PCI_IDS" = 1 ]; then bash "$KIT/qemu/strong-pci-ids.sh"; fi
   if [ "$STRONG_SUBSYS_IDS" = 1 ]; then bash "$KIT/qemu/strong-subsys-ids.sh"; fi
