@@ -2,10 +2,14 @@
 # rebrand-vm3d.sh - produce a rebranded copy of the VMware vm3d (SVGA 3D) WDDM driver so it binds
 # to the rebranded vmvga PCI identity and shows a non-VMware card name in the guest.
 #
-# It edits the INF's hardware IDs and the Device Manager name/vendor strings, and DROPS the
-# catalog (vm3d.cat). An INF whose catalog no longer matches is an unsigned driver: it installs
-# and loads ONLY with DSE off (the --dse / patched kvm.ko). The binaries keep their vm3d* names
-# (a residual on-disk tell); this build rebrands the PCI identity and the visible card name only.
+# It edits the INF's hardware IDs and the Device Manager name/vendor strings, and KEEPS the
+# CatalogFile directive (the shipped install-signed.ps1 regenerates and self-signs vm3d.cat on
+# the guest). The Driver Store IMPORT enforces a signed catalog independently of DSE -- DSE off
+# only bypasses the kernel LOAD check -- so a catalog-less package is rejected with 0xE000022F.
+# install-signed.ps1 creates a self-signed cert, trusts it (Root + TrustedPublisher), builds and
+# signs the catalog, and installs; the .sys then loads via DSE off (no test-signing needed). The
+# binaries keep their vm3d* names (a residual on-disk tell); this rebrands the PCI vendor and the
+# visible card name only. Device id stays 0x0405 (vm3dmp.sys requires it).
 #
 # usage:
 #   VMVGA_VENDOR_ID=0x1002 VMVGA_DEVICE_ID=0x7777 \
@@ -55,7 +59,7 @@ t = t.replace("VMware SVGA 3D Accelerator setup file", "Display adapter setup fi
 t = t.replace("Broadcom. All Rights Reserved.", "%s All Rights Reserved." % os.environ["VENDOR"])
 t = t.replace('The term "Broadcom" refers to Broadcom Inc and/or its subsidiaries.',
               "Rebranded display adapter driver.")
-t = "".join(l for l in t.splitlines(keepends=True) if not l.lstrip().startswith("CatalogFile"))
+# CatalogFile is kept: install-signed.ps1 regenerates and self-signs vm3d.cat on the guest.
 open(p, "w", encoding="latin-1").write(t)
 PY
 
@@ -63,10 +67,13 @@ PY
 # user-visible card name rebranded.
 grep -q "VEN_${VEN}&DEV_${DEV}" "$inf" || { echo "rebrand-vm3d.sh ERROR: new hardware ID not written" >&2; exit 1; }
 ! grep -q 'VEN_15AD&DEV_0405' "$inf" || { echo "rebrand-vm3d.sh ERROR: VMware hardware ID still present" >&2; exit 1; }
-! grep -q '^CatalogFile' "$inf" || { echo "rebrand-vm3d.sh ERROR: CatalogFile still present" >&2; exit 1; }
+grep -q '^CatalogFile' "$inf" || { echo "rebrand-vm3d.sh ERROR: CatalogFile directive missing" >&2; exit 1; }
 ! grep -q 'SVGA = "VMware' "$inf" || { echo "rebrand-vm3d.sh ERROR: visible name still VMware" >&2; exit 1; }
 
-echo "rebrand-vm3d.sh: wrote $out (PCI\\VEN_${VEN}&DEV_${DEV}&SUBSYS_${SUBSYS}, name \"${VMVGA_BRAND_NAME}\", unsigned/no-catalog)"
+# Ship the guest-side self-sign + install helper next to the driver.
+cp "$(dirname "$0")/install-signed.ps1" "$out/" || { echo "rebrand-vm3d.sh ERROR: install-signed.ps1 not found beside this script" >&2; exit 1; }
+
+echo "rebrand-vm3d.sh: wrote $out (PCI\\VEN_${VEN}&DEV_${DEV}&SUBSYS_${SUBSYS}, name \"${VMVGA_BRAND_NAME}\"; CatalogFile kept -- run install-signed.ps1 on the guest to self-sign + install)"
 # Residual internal references (INF section names like [VMware...], and the on-disk vm3d* file
 # names) are NOT user-visible and are not read by vmaware; report them for transparency.
 resid=$(grep -icE 'vmware|broadcom' "$inf" || true)
