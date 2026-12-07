@@ -63,6 +63,35 @@ t = t.replace('The term "Broadcom" refers to Broadcom Inc and/or its subsidiarie
 open(p, "w", encoding="latin-1").write(t)
 PY
 
+# Patch the miniport's embedded hardware-id string so vm3dmp.sys accepts the rebranded device.
+# The driver looks its own PCI id up in a device->flags/version table wired to VMware's id
+# (PCI\VEN_15AD&DEV_0405&SUBSYS_040515AD&REV_00); a non-matching id makes AddDevice return
+# STATUS_NOT_SUPPORTED (0xC00000BB). Same-length in-place replace (VEN 4 / DEV 4 / SUBSYS 8 hex).
+# The self-signed catalog (install-signed.ps1) then covers the patched binaries; they load via
+# DSE off.
+VEN="$VEN" DEV="$DEV" SUBSYS="$SUBSYS" python3 -I - "$out" <<'PY'
+import os, sys
+d = sys.argv[1]
+old = "PCI\\VEN_15AD&DEV_0405&SUBSYS_040515AD&REV_00".encode("utf-16le")
+new = ("PCI\\VEN_%s&DEV_%s&SUBSYS_%s&REV_00"
+       % (os.environ["VEN"], os.environ["DEV"], os.environ["SUBSYS"])).encode("utf-16le")
+if len(old) != len(new):
+    sys.exit("rebrand-vm3d.sh ERROR: patched hardware-id string length differs")
+hits = 0
+for fn in ("vm3dmp.sys", "vm3dmp-debug.sys", "vm3dmp-stats.sys"):
+    p = os.path.join(d, fn)
+    if not os.path.exists(p):
+        continue
+    b = open(p, "rb").read()
+    n = b.count(old)
+    if n:
+        open(p, "wb").write(b.replace(old, new))
+        hits += n
+if hits == 0:
+    sys.exit("rebrand-vm3d.sh ERROR: VMware hardware-id string not found in any miniport .sys")
+print("rebrand-vm3d.sh: patched miniport hardware-id in %d location(s)" % hits)
+PY
+
 # Verify the rebrand took: new PCI id present, VMware PCI id gone, catalog gone, and the
 # user-visible card name rebranded.
 grep -q "VEN_${VEN}&DEV_${DEV}" "$inf" || { echo "rebrand-vm3d.sh ERROR: new hardware ID not written" >&2; exit 1; }
