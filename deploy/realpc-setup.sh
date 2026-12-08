@@ -54,7 +54,7 @@ CFG_SOURCE_ASSET="SOURCE-COMMIT"
 
 set -uo pipefail
 
-SCRIPT_VERSION="1.9.0"  # shown at startup; bump on every change to this script
+SCRIPT_VERSION="1.10.0"  # shown at startup; bump on every change to this script
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SELF_NAME%.*}"
@@ -992,6 +992,15 @@ with open(sys.argv[1], encoding="utf-8") as f:
 assert profile["summary"]["cpu_source"] == "host"
 assert profile["summary"]["cpu"] == sys.argv[2]
 PY
+  # With cloak on, the rendered args carry -cpu ...,realpc-cloak=on. A QEMU that was not
+  # rebuilt with realpc-cloak.sh does not know that property and the VM fails to start, so
+  # fail here -- before writing the config -- instead of leaving an unbootable VM.
+  if [[ "$CLOAK" == 1 ]]; then
+    local qbin; qbin="$(command -v qemu-system-x86_64 || echo /usr/bin/qemu-system-x86_64)"
+    if ! "$qbin" -cpu host,help 2>/dev/null | grep -qi 'realpc-cloak'; then
+      die "Installed QEMU does not expose the 'realpc-cloak' CPU property. Install this release's QEMU first (--mode normal or --mode update), or run configvm with --cloak 0."
+    fi
+  fi
   local skip_flag=""
   if [[ "$SKIP_DISK_SIZE" == 1 ]]; then
     skip_flag="--skip-disk-size"

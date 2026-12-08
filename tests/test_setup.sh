@@ -716,6 +716,9 @@ CFG
     [[ "$1" == status ]] || return 1
     printf 'status: stopped\n'
   }
+  # configvm asserts the installed QEMU exposes the realpc-cloak property (CLOAK=1 default);
+  # stand in for a patched QEMU so the contract test exercises the write path, not the gate.
+  qemu-system-x86_64(){ printf 'realpc-cloak=<bool>\n'; }
   configvm >/dev/null
   conf="$PVE_QEMU_DIR/100.conf"
   grep -q '^vga: none$' "$conf"

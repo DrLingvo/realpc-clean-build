@@ -34,7 +34,7 @@ import uuid
 import importlib.util
 from pathlib import Path
 
-__version__ = "1.1.0"  # bump on every change to this script
+__version__ = "1.2.0"  # bump on every change to this script
 
 CHIPSET_SPEC = importlib.util.spec_from_file_location(
     "chipset_map", str(Path(__file__).with_name("chipset_map.py")))
@@ -473,8 +473,20 @@ def gen(platform, kind, host_sensors, pmu=True, tsc_pin=False, host_vendor="unkn
     # frequency. pmu=on turns on KVM's in-guest PMU so CPUID.0AH is non-zero (its absence is
     # a VM tell). tsc-frequency pins the reported/measured TSC rate to the claimed model's
     # base clock (opt-in; see the warning in main()).
-    cpu_opts = ["host", "host-cache-info=on", "hypervisor=off",
-                "vmware-cpuid-freq=false", "enforce=false", "host-phys-bits=true"]
+    #
+    # kvm=off      : QEMU stops advertising the KVM paravirt leaves (CPUID 0x40000000
+    #                "KVMKVMKVM" / 0x40000001). This is the QEMU-level half that hides the
+    #                KVM signature and, with hypervisor=off, the CPUID.1:ECX[31] hypervisor
+    #                bit -- independent of the realpc-cloak kvm.ko path, so a cloaked VM is
+    #                not left exposed if the module marker does not engage.
+    # kvm-pv-enforce-cpuid=on : a cloaked guest cannot use a KVM PV feature that is not in
+    #                its CPUID (bare metal has none), keeping behaviour consistent with the
+    #                hidden leaves above.
+    # invtsc       : expose an invariant TSC (CPUID 0x80000007:EDX[8]), which every real
+    #                modern CPU reports; its absence is a VM tell.
+    cpu_opts = ["host", "host-cache-info=on", "hypervisor=off", "kvm=off",
+                "kvm-pv-enforce-cpuid=on", "vmware-cpuid-freq=false", "enforce=false",
+                "host-phys-bits=true", "invtsc"]
     if pmu:
         cpu_opts.append("pmu=on")
     tsc_hz = cpu_base_hz(cpu) if tsc_pin else None
@@ -495,7 +507,11 @@ def gen(platform, kind, host_sensors, pmu=True, tsc_pin=False, host_vendor="unkn
         f'-smbios type=3,manufacturer="{qemu_opt(board_vendor)}",type={p["chassis"]},version="1.0",serial={qemu_opt(chassis_serial)},asset={qemu_opt(chassis_asset)},sku="{qemu_opt(board_model)}" '
         f'-smbios type=4,sock_pfx="{qemu_opt(p["socket"])}",manufacturer="{qemu_opt(p["cpu_vendor"])}",version="{qemu_opt(cpu)}",processor-id=0x{processor_id:08x} '
         f'-smbios type=17,loc_pfx="DIMM",bank="BANK",manufacturer="{qemu_opt(mem_vendor)}",part="{qemu_opt(mem_part)}",speed={speed},serial={qemu_opt(serial17)},asset={qemu_opt(asset17)} '
-        '-smbios type=41,designation="Onboard LAN",kind=ethernet,instance=1,pcidev=net0'
+        '-smbios type=41,designation="Onboard LAN",kind=ethernet,instance=1,pcidev=net0 '
+        # q35 CPU-hotplug raises an SMI the guest can time; a fixed-topology desktop never
+        # hotplugs a CPU, so silence it to remove that behavioural tell.
+        '-global ICH9-LPC.x-smi-cpu-hotplug=off '
+        '-global ICH9-LPC.x-smi-cpu-hotunplug=off'
     )
     summary = {
         "platform": platform, "kind": kind, "cpu_source": cpu_source,
@@ -554,6 +570,7 @@ def main():
                          "needs host hardware TSC scaling and breaks live migration)")
     ap.add_argument("--list", action="store_true")
     a = ap.parse_args()
+    print(f"gen-profile.py {__version__}", file=sys.stderr)
     if a.list:
         for k, v in PLATFORMS.items():
             mt, mf, _, _ = MEM_CLASS[v["mem_class"]]

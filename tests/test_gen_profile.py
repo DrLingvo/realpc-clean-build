@@ -67,6 +67,19 @@ Processor Information
             host_cpu_model="Test Host CPU")
         self.assertNotIn("host-sensors=on", unknown_args)
 
+    def test_cpu_hardening_flags_and_smi_globals_are_emitted(self):
+        # The KVM-signature / hypervisor-bit hiding must not depend only on the realpc-cloak
+        # kvm.ko path: QEMU itself hides them via kvm=off + hypervisor=off, with invtsc and
+        # kvm-pv-enforce-cpuid for bare-metal consistency, and the CPU-hotplug SMIs silenced.
+        _, args, _, _, _ = MODULE.gen(
+            "intel_desktop_lga1700", "neutral", 1, host_vendor="intel",
+            host_cpu_model="Intel(R) Core(TM) i7-10700T CPU @ 2.00GHz")
+        cpu_opts = args.split("-cpu ", 1)[1].split(" ", 1)[0].split(",")
+        for flag in ("hypervisor=off", "kvm=off", "kvm-pv-enforce-cpuid=on", "invtsc"):
+            self.assertIn(flag, cpu_opts)
+        self.assertIn("-global ICH9-LPC.x-smi-cpu-hotplug=off", args)
+        self.assertIn("-global ICH9-LPC.x-smi-cpu-hotunplug=off", args)
+
     def test_generated_uuid_is_rfc4122_version_4(self):
         _, args, _, _, _ = MODULE.gen(
             "intel_desktop_lga1700", "neutral", 0, host_vendor="intel",

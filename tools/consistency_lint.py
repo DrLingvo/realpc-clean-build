@@ -7,7 +7,7 @@ import re
 import shlex
 import sys
 
-__version__ = "1.3.0"  # bump on every change to this script
+__version__ = "1.4.0"  # bump on every change to this script
 
 BAD_OUIS = {"52:54:00", "BC:24:11"}
 BAD_ARGS = ("virtio", "spice", "qemu-xhci", "pvpanic", "pcie-pci-bridge")
@@ -87,7 +87,8 @@ def lint(text, profile, require_files=True):
             "type 1 UUID differs from profile")
 
     cpu = next((args[i + 1] for i, token in enumerate(args[:-1]) if token == "-cpu"), "")
-    for option in ("host", "host-cache-info=on", "hypervisor=off", "vmware-cpuid-freq=false", "pmu=on"):
+    for option in ("host", "host-cache-info=on", "hypervisor=off", "kvm=off",
+                   "kvm-pv-enforce-cpuid=on", "vmware-cpuid-freq=false", "pmu=on", "invtsc"):
         require(errors, option in cpu.split(","), f"CPU option {option} is missing")
     for marker in BAD_ARGS:
         require(errors, marker not in args_line.lower(), f"forbidden virtual device marker: {marker}")
