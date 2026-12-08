@@ -24,7 +24,7 @@ param(
     [double]$JitterMaxUs= 20,     # pass threshold: jitter p99.99 (us)
     [int]$StallMax      = 20      # pass threshold: count of stalls > 100 us
 )
-$RP_BENCH_VERSION = "1.0.0"
+$RP_BENCH_VERSION = "1.1.0"   # 1.1.0: jitter over the full window via a bounded histogram
 ############################# /CONFIG #########################################
 
 Write-Host "realpc-timing-bench $RP_BENCH_VERSION" -ForegroundColor Cyan
@@ -51,25 +51,41 @@ public static class RealpcBench {
         return (double)(b - a) * 1e9 / f / iters;
     }
 
-    // Sample QPC back-to-back for `ms` milliseconds; return the gap between
-    // consecutive reads, in nanoseconds. The tail of this distribution is jitter.
-    public static long[] Gaps(int ms) {
+    // Sample QPC back-to-back for the FULL `ms` window and accumulate the gaps
+    // between consecutive reads into a bounded histogram, so the measurement
+    // covers the whole window (not just the first fraction of a second) while
+    // using fixed memory. Percentiles are read back from the histogram.
+    // Returns: [p50ns, p99ns, p9999ns, stalls>100us, maxns, count].
+    public static double[] Jitter(int ms) {
         long f; QueryPerformanceFrequency(out f);
         double tpc = 1e9 / f;                          // ns per tick
+        const int BUCKETNS = 100;                      // ~QPC tick resolution
+        const int NB = 100000;                         // 0..10 ms in 100 ns buckets
+        long[] h = new long[NB + 1];                   // last bucket = overflow (>10 ms)
+        long count = 0, stalls = 0, maxns = 0;
         long start, now, prev;
         QueryPerformanceCounter(out start); prev = start; now = start;
-        // 10M samples (~80 MB) is ample for a p99.99 and bounds memory; stop at
-        // whichever comes first, the time budget or a full buffer.
-        var buf = new long[10000000];
-        int n = 0;
-        long budget = (long)(f * ms / 1000.0);
-        while (n < buf.Length && now - start < budget) {
+        long budget = (long)(f * (double)ms / 1000.0);
+        while (now - start < budget) {
             QueryPerformanceCounter(out now);
-            long d = now - prev; prev = now;
-            buf[n++] = (long)(d * tpc);
+            long dns = (long)((now - prev) * tpc); prev = now;
+            count++;
+            if (dns > maxns) maxns = dns;
+            if (dns > 100000) stalls++;
+            int b = (int)(dns / BUCKETNS);
+            if (b < 0) b = 0; if (b > NB) b = NB;
+            h[b]++;
         }
-        var outp = new long[n];
-        Array.Copy(buf, outp, n);
+        double[] pct = { 50, 99, 99.99 };
+        long[] target = new long[3];
+        for (int i = 0; i < 3; i++) target[i] = (long)Math.Ceiling(pct[i] / 100.0 * count);
+        double[] outp = new double[6];
+        int pi = 0; long cum = 0;
+        for (int b = 0; b <= NB && pi < 3; b++) {
+            cum += h[b];
+            while (pi < 3 && cum >= target[pi]) { outp[pi] = (double)b * BUCKETNS; pi++; }
+        }
+        outp[3] = stalls; outp[4] = maxns; outp[5] = count;
         return outp;
     }
 }
@@ -83,18 +99,14 @@ Write-Host ""
 Write-Host "measuring QPC cost ($QpcIters calls)..."
 $qpcNs = [RealpcBench]::QpcCostNs($QpcIters)
 
-Write-Host "sampling jitter for $Seconds s..."
-$gaps = [RealpcBench]::Gaps($Seconds * 1000)
-$sorted = [long[]]$gaps; [Array]::Sort($sorted)
-function Pct($arr, [double]$p) {
-    if ($arr.Length -eq 0) { return 0 }
-    $i = [int][Math]::Floor($p / 100.0 * ($arr.Length - 1))
-    return $arr[$i]
-}
-$p50   = (Pct $sorted 50)   / 1000.0   # ns -> us
-$p99   = (Pct $sorted 99)   / 1000.0
-$p9999 = (Pct $sorted 99.99)/ 1000.0
-$stalls = ($gaps | Where-Object { $_ -gt 100000 }).Count   # gaps > 100 us
+Write-Host "sampling jitter for $Seconds s (full window)..."
+$j = [RealpcBench]::Jitter($Seconds * 1000)
+$p50    = $j[0] / 1000.0   # ns -> us
+$p99    = $j[1] / 1000.0
+$p9999  = $j[2] / 1000.0
+$stalls = [long]$j[3]
+$maxus  = $j[4] / 1000.0
+$count  = [long]$j[5]
 
 function Row($name, $value, $unit, $ok) {
     $mark = if ($ok) { "[ ok ]" } else { "[FAIL]" }
@@ -103,11 +115,12 @@ function Row($name, $value, $unit, $ok) {
 }
 
 Write-Host ""
-Write-Host "results ($($gaps.Length) samples):"
+Write-Host "results ($count samples over $Seconds s):"
 Row "QPC cost"        $qpcNs   "ns" ($qpcNs   -lt $QpcMaxNs)
 Row "jitter p50"      $p50     "us" $true
 Row "jitter p99"      $p99     "us" $true
 Row "jitter p99.99"   $p9999   "us" ($p9999   -lt $JitterMaxUs)
+Row "jitter max"      $maxus   "us" $true
 Row "stalls > 100us"  $stalls  ""   ($stalls  -lt $StallMax)
 
 $pass = ($qpcNs -lt $QpcMaxNs) -and ($p9999 -lt $JitterMaxUs) -and ($stalls -lt $StallMax)
