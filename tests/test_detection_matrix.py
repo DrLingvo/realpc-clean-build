@@ -26,7 +26,7 @@ class DetectionMatrixTest(unittest.TestCase):
             "Gateway/network observation | KNOWN",
             "Complete VM invisibility | KNOWN",
             "NOT_TESTED`, `ERROR`, `TIMEOUT",
-            "timing/jitter implementation is unchanged",
+            "Pinning does not change this signal",
             "real mouse and keyboard",
             "Win32_MemoryDevice",
             "VEN_1B36",

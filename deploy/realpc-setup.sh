@@ -63,6 +63,9 @@ CFG_AFFINITY=""                           # configvm: host CPU list to pin the V
                                           #   socket). Sets Proxmox 'affinity' and turns cpu-pm=on on. Empty = no pin.
 CFG_HUGEPAGES=""                          # configvm: back VM memory with hugepages: 2 (2M), 1024 (1G) or any.
                                           #   Host must have them reserved (vm.nr_hugepages) or the VM won't start.
+CFG_PIN=0                                 # configvm: 1 = install the realpc-pin post-start hookscript
+                                          #   (per-vCPU SMT-pair pinning + emulator off vCPUs + governor=performance;
+                                          #   placement only, cores stay shareable so VM density is unchanged).
 
 CFG_AML=(ssdt.aml)                        # WSMT comes from the patched OVMF firmware, not injected
 CFG_KERNEL_ASSET="realpc-kernel-tools.tar.gz"
@@ -75,7 +78,7 @@ CFG_SOURCE_ASSET="SOURCE-COMMIT"
 
 set -uo pipefail
 
-SCRIPT_VERSION="1.16.0"  # shown at startup; bump on every change to this script
+SCRIPT_VERSION="1.17.0"  # shown at startup; bump on every change to this script
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SELF_NAME%.*}"
@@ -87,7 +90,7 @@ SKIP_DISK_SIZE="$CFG_SKIP_DISK_SIZE"; ALLOW_FOREIGN_PKG="$CFG_ALLOW_FOREIGN_PKG"
 HOST_SENSORS="$CFG_HOST_SENSORS"; PMU_ON="$CFG_PMU"; CLOAK="$CFG_CLOAK"; DSE="$CFG_DSE"; CPU_PM="$CFG_CPU_PM"; SKIN="$CFG_SKIN"
 AST_VGA="$CFG_AST_VGA"; AST_VGA_TRACE="$CFG_AST_VGA_TRACE"; VMVGA="$CFG_VMVGA"
 STRONG_REBOOT_REQUIRED=0   # set when kvm.ko was staged (kvm held by kvmgt/other) and needs a reboot
-AFFINITY="$CFG_AFFINITY"; HUGEPAGES="$CFG_HUGEPAGES"
+AFFINITY="$CFG_AFFINITY"; HUGEPAGES="$CFG_HUGEPAGES"; PIN="$CFG_PIN"
 
 usage(){
   cat <<'EOF'
@@ -119,6 +122,8 @@ Options:
   --affinity LIST   configvm: pin the VM to host CPUs (e.g. "0-7,8-15", one socket) and enable
                     cpu-pm=on (native MWAIT/HLT + APERF/MPERF). Without it cpu-pm stays off.
   --hugepages V     configvm: back VM memory with hugepages (2 | 1024 | any); host must reserve them.
+  --pin             configvm: install the realpc-pin post-start hookscript (SMT-pair vCPU pinning,
+                    emulator off the vCPU cores, governor=performance; cores stay shareable).
   --skip-disk-size  configvm: skip exact real-SSD disk sizing (TESTING; capacity stays a
                     round VM-tell). Lets configvm finish on block storage (LVM-thin).
   --kvm-prebuilt    Use the release kvm.ko for the exact running kernel (default)
@@ -169,6 +174,7 @@ while [[ $# -gt 0 ]]; do
     --cpu-pm) CPU_PM=1; shift ;;
     --affinity) AFFINITY="${2:?missing value for --affinity}"; shift 2 ;;
     --hugepages) HUGEPAGES="${2:?missing value for --hugepages}"; shift 2 ;;
+    --pin) PIN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -1222,6 +1228,25 @@ PY
     qm set "$VMID" --hugepages "$HUGEPAGES" >/dev/null \
       && ok "VM $VMID memory backed by ${HUGEPAGES} hugepages (host must have them reserved)" \
       || warn "Could not set hugepages=$HUGEPAGES on VM $VMID"
+  fi
+  # Install the realpc-pin post-start hookscript: per-vCPU SMT-pair pinning, the
+  # emulator/iothread threads moved off the vCPU cores, and governor=performance.
+  # Placement only (no isolcpus / exclusive reservation), so VM density is unchanged.
+  if [[ "$PIN" == 1 ]]; then
+    local hook_src="$tools_dir/realpc-pin.sh" snip_dir="/var/lib/vz/snippets"
+    if [[ ! -f "$hook_src" ]]; then
+      warn "realpc-pin.sh not found in the tools bundle; skipping --pin"
+    else
+      mkdir -p "$snip_dir"
+      install -m 0755 "$hook_src" "$snip_dir/realpc-pin.sh"
+      if qm set "$VMID" --hookscript local:snippets/realpc-pin.sh >/dev/null 2>&1; then
+        ok "Installed realpc-pin hookscript on VM $VMID (SMT-pair pinning + governor on start)"
+      else
+        warn "Could not set the hookscript. Enable snippets on a storage, e.g.:"
+        warn "  pvesm set local --content iso,vztmpl,backup,snippets"
+        warn "then: qm set $VMID --hookscript local:snippets/realpc-pin.sh"
+      fi
+    fi
   fi
   st_set CONTRACT_VERSION 1
   st_set "CONF_SHA_$VMID" "$(sha256sum "$conf" | awk '{print $1}')"
