@@ -53,6 +53,10 @@ CFG_AST_VGA_TRACE=0                       # configvm: 1 = ast-vga,trace=on (brin
 CFG_VMVGA=0                               # configvm: 1 = attach the vmvga (VMware SVGA II) display
                                           # device to this VM as a realpc-managed args.d fragment
                                           # (cloak/skin preserved). --vmvga sets 1. 2D path, vmport off.
+CFG_STD_GRAPHICS=0                        # configvm: 1 = reset graphics to standard Proxmox: force
+                                          # vga=std (Microsoft Basic Display, no guest drivers) and
+                                          # drop any managed ast-vga/vmvga display fragments. --std-graphics
+                                          # sets 1. Use when GPU work is handled elsewhere.
 CFG_SKIN=""                               # configvm: apply a hardware skin. A skins/ name (e.g.
                                           # dell-optiplex-5080) resolved in the VM tools, or a path to a
                                           # realpc-skin-collect.py JSON. Empty = random/platform profile.
@@ -78,7 +82,7 @@ CFG_SOURCE_ASSET="SOURCE-COMMIT"
 
 set -uo pipefail
 
-SCRIPT_VERSION="1.17.0"  # shown at startup; bump on every change to this script
+SCRIPT_VERSION="1.18.0"  # shown at startup; bump on every change to this script
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SELF_NAME%.*}"
@@ -88,7 +92,7 @@ DOWNLOAD="$CFG_DOWNLOAD"; LOG="$CFG_LOG"; LOGFILE="$CFG_LOGFILE"; VMID="$CFG_VMI
 YES="$CFG_YES"; CPU_MODEL=""; HOST_SOCKET=""; KSRC="$CFG_KSRC"; KVM_BUILD="$CFG_KVM_BUILD"
 SKIP_DISK_SIZE="$CFG_SKIP_DISK_SIZE"; ALLOW_FOREIGN_PKG="$CFG_ALLOW_FOREIGN_PKG"
 HOST_SENSORS="$CFG_HOST_SENSORS"; PMU_ON="$CFG_PMU"; CLOAK="$CFG_CLOAK"; DSE="$CFG_DSE"; CPU_PM="$CFG_CPU_PM"; SKIN="$CFG_SKIN"
-AST_VGA="$CFG_AST_VGA"; AST_VGA_TRACE="$CFG_AST_VGA_TRACE"; VMVGA="$CFG_VMVGA"
+AST_VGA="$CFG_AST_VGA"; AST_VGA_TRACE="$CFG_AST_VGA_TRACE"; VMVGA="$CFG_VMVGA"; STD_GRAPHICS="$CFG_STD_GRAPHICS"
 STRONG_REBOOT_REQUIRED=0   # set when kvm.ko was staged (kvm held by kvmgt/other) and needs a reboot
 AFFINITY="$CFG_AFFINITY"; HUGEPAGES="$CFG_HUGEPAGES"; PIN="$CFG_PIN"
 
@@ -117,6 +121,8 @@ Options:
                     the VM's QEMU stderr; bring-up/debug only).
   --vmvga           configvm: attach the vmvga (VMware SVGA II) display device to this VM
                     (managed args.d fragment; coexists with cloak/skin). 2D, vmport off.
+  --std-graphics    configvm: reset graphics to standard Proxmox - force vga=std (Microsoft
+                    Basic Display, no guest drivers) and drop managed ast-vga/vmvga fragments.
   --skin NAME|PATH  configvm: apply a hardware skin. A skins/ name (e.g. dell-optiplex-5080)
                     or a path to a realpc-skin-collect.py JSON. Sets SMBIOS + ACPI OEM per VM.
   --affinity LIST   configvm: pin the VM to host CPUs (e.g. "0-7,8-15", one socket) and enable
@@ -165,6 +171,7 @@ while [[ $# -gt 0 ]]; do
     --ast-vga) AST_VGA=1; shift ;;
     --ast-vga-trace) AST_VGA=1; AST_VGA_TRACE=1; shift ;;
     --vmvga) VMVGA=1; shift ;;
+    --std-graphics) STD_GRAPHICS=1; shift ;;
     --skin) SKIN="${2:?missing value for --skin}"; shift 2 ;;
     --kvm-prebuilt) KVM_BUILD=0; shift ;;
     --kvm-build) KVM_BUILD=1; shift ;;
@@ -1168,6 +1175,17 @@ PY
     python3 "$tools_dir/vm-config.py" --config "$conf" --vmid "$VMID" --resize-up \
       || die "Disk resize to a real SKU size failed; no configuration was written (try --skip-disk-size to test on block storage)"
     info "Disk growth is not undone by rollback (growing a thin disk is safe and reversible only by you)"
+  fi
+  # Reset graphics to standard Proxmox: drop any managed display fragments and force vga=std
+  # (Microsoft Basic Display, no guest drivers). Done before the args are rebuilt below (so the
+  # fragments are gone) and before vga is carried over from the live config (so std sticks).
+  # GPU work is handled elsewhere; this is the clean baseline.
+  if [[ "$STD_GRAPHICS" == 1 ]]; then
+    [[ "$AST_VGA" == 1 || "$VMVGA" == 1 ]] && die "--std-graphics cannot be combined with --ast-vga/--vmvga"
+    rm -f "$HOST_TOOLS_ARGS_D/$VMID/60-ast-vga.args" "$HOST_TOOLS_ARGS_D/$VMID/61-vmvga.args"
+    qm set "$VMID" --vga std >/dev/null \
+      && ok "Graphics reset to standard (vga=std; ast-vga/vmvga fragments removed)" \
+      || warn "Could not set vga=std on VM $VMID"
   fi
   # Managed ast-vga attachment: write the device as a realpc-owned args.d fragment so the
   # rebuilt args below pick it up (cloak/skin preserved). Opt-in via --ast-vga/--ast-vga-trace.
