@@ -209,9 +209,13 @@ if [ "${VM_EXIT_JITTER:-0}" = "1" ]; then
 fi
 
 # --- build just the kvm modules --------------------------------------------------------
-# A vendored Proxmox headers tree is already prepared; preparing it again needs a full source
-# tree and would fail. A freshly fetched full source tree still needs the prepare step.
-if [ "${REALPC_PREPARED:-0}" != 1 ]; then
+if [ "${REALPC_PREPARED:-0}" = 1 ]; then
+  # The Proxmox headers tree is configured but ships no compiled host tools. Build just the
+  # kbuild host tools the external-module build needs (fixdep, modpost, ...). These targets use
+  # the already-prepared config and do NOT re-parse the Kconfig hierarchy, unlike modules_prepare.
+  make -j"$(nproc)" scripts_basic
+  make -j"$(nproc)" scripts
+else
   make prepare modules_prepare -j"$(nproc)"
 fi
 make -j"$(nproc)" M=arch/x86/kvm
