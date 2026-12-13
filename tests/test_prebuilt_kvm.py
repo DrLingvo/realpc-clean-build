@@ -115,7 +115,7 @@ class PrebuiltKvmRecipeTests(unittest.TestCase):
         self.assertIn('git.proxmox.com/git/pve-kernel.git', vend)
         self.assertIn('fetch_exact_commit', vend)
         self.assertIn('patches/kernel/', vend)
-        self.assertIn('discover_pve_commit', vend)
+        self.assertIn('resolve_pve_source', vend)
         self.assertIn('SUITE=bookworm', vend)
         self.assertIn('arch/x86/kvm', vend)
         self.assertIn('virt/kvm', vend)

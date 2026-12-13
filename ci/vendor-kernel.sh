@@ -86,46 +86,61 @@ fetch_exact_commit(){   # dir url commit
   echo "Could not fetch pinned commit $commit from $url" >&2; return 1
 }
 
-# Discover the pve-kernel release commit for this kernel when it is not pinned above. Proxmox
-# tags each kernel release; the scheme is "<suite>-<krel>" (e.g. bookworm-6.5.13-6-pve) or the
-# newer "proxmox-kernel-<krel>". Query the exact tag refs by name (robust even when a full tag
-# listing is truncated), preferring the peeled object id for annotated tags.
-discover_pve_commit(){
-  echo "Discovering pve-kernel release tag for $KREL ..." >&2
-  local cand sha
+# Populate $work/src/pve-kernel checked out at the release for this kernel, setting PVE_COMMIT.
+#   - pinned commit (fast path, e.g. 7.0.14): shallow-fetch it;
+#   - exact tag ref by name ("<suite>-<krel>" / "proxmox-kernel-<krel>"): shallow-fetch its commit;
+#   - otherwise (old kernels whose tags were pruned, e.g. 6.5): full clone + find the commit whose
+#     debian/changelog introduced version (PKGVER) via pickaxe, then check it out.
+resolve_pve_source(){
+  local dir="$work/src/pve-kernel" cand sha
+  if [ -n "$PVE_COMMIT" ]; then
+    echo "Fetching pinned pve-kernel $PVE_COMMIT ..." >&2
+    fetch_exact_commit "$dir" "$PVE_URL" "$PVE_COMMIT"; return
+  fi
+  echo "Resolving pve-kernel release for $KREL (PKGVER $PKGVER) ..." >&2
   for cand in "${SUITE}-${KREL}" "proxmox-kernel-${KREL}" "pve-kernel-${KREL}"; do
     sha=$(git ls-remote "$PVE_URL" "refs/tags/${cand}^{}" 2>/dev/null | awk 'NR==1{print $1}')
     [ -z "$sha" ] && sha=$(git ls-remote "$PVE_URL" "refs/tags/${cand}" 2>/dev/null | awk 'NR==1{print $1}')
     if [ -n "$sha" ]; then
       echo "Matched tag $cand -> $sha" >&2
-      echo "$sha"; return 0
+      PVE_COMMIT="$sha"; fetch_exact_commit "$dir" "$PVE_URL" "$sha"; return
     fi
   done
-  echo "No pve-kernel tag matched for $KREL. Tried: ${SUITE}-${KREL}, proxmox-kernel-${KREL}, pve-kernel-${KREL}" >&2
-  echo "----- available pve-kernel tags (reference) -----" >&2
-  git ls-remote --tags "$PVE_URL" 2>/dev/null | awk '{print $2}' | sed 's,refs/tags/,,; s,\^{},,' | sort -u >&2
-  return 1
+  echo "No release tag; searching pve-kernel history for changelog ($PKGVER) ..." >&2
+  git clone --filter=blob:none --no-checkout "$PVE_URL" "$dir" >&2
+  # Commit that introduced the version into debian/changelog, across all branches. Pickaxe lists
+  # newest first; the top hit is the release commit. Try "(PKGVER)" then the bare version.
+  sha=$(git -C "$dir" log --all --format=%H -S "($PKGVER)" -- debian/changelog 2>/dev/null | head -1)
+  [ -z "$sha" ] && sha=$(git -C "$dir" log --all --format=%H -S "$PKGVER" -- debian/changelog 2>/dev/null | head -1)
+  if [ -z "$sha" ]; then
+    echo "Could not find a pve-kernel commit whose changelog mentions ($PKGVER)." >&2
+    echo "Branches:" >&2; git -C "$dir" branch -r 2>/dev/null | head -40 >&2
+    return 1
+  fi
+  git -C "$dir" checkout -q --detach "$sha"
+  PVE_COMMIT="$sha"
+  echo "Found pve-kernel $sha via changelog pickaxe" >&2
 }
 
-if [ -z "$PVE_COMMIT" ]; then
-  PVE_COMMIT=$(discover_pve_commit) || {
-    echo "Could not auto-discover a pve-kernel tag matching $PKGVER; pin it in ci/vendor-kernel.sh" >&2
-    exit 1
-  }
-  echo "Discovered pve-kernel commit $PVE_COMMIT for $PKGVER"
-fi
-
-echo "Fetching pve-kernel $PVE_COMMIT ..."
-fetch_exact_commit "$work/src/pve-kernel" "$PVE_URL" "$PVE_COMMIT"
+resolve_pve_source || { echo "Could not obtain pve-kernel source for $KREL; pin PVE_COMMIT/UBUNTU_COMMIT in ci/vendor-kernel.sh" >&2; exit 1; }
 # Confirm the source version matches PKGVER.
 changelog_ver=$(sed -n '1s/.*(\([^)]*\)).*/\1/p' "$work/src/pve-kernel/debian/changelog" 2>/dev/null || true)
-[ -n "$changelog_ver" ] && echo "pve-kernel changelog top: $changelog_ver (want $PKGVER)"
+echo "pve-kernel commit $PVE_COMMIT; changelog top: ${changelog_ver:-unknown} (want $PKGVER)"
+case "$changelog_ver" in
+  *"$PKGVER"*) : ;;
+  *) echo "WARNING: changelog top ($changelog_ver) does not contain PKGVER ($PKGVER)" >&2 ;;
+esac
 
 # The linked ubuntu-kernel submodule commit carries the actual kernel source.
 if [ -z "$UBUNTU_COMMIT" ]; then
   UBUNTU_COMMIT=$(git -C "$work/src/pve-kernel" ls-tree HEAD submodules/ubuntu-kernel 2>/dev/null \
     | awk '$1=="160000"{print $3}')
-  [ -n "$UBUNTU_COMMIT" ] || { echo "Could not read ubuntu-kernel submodule commit" >&2; exit 1; }
+  # Fallback: any gitlink in the tree (older layouts may name the submodule differently).
+  [ -z "$UBUNTU_COMMIT" ] && UBUNTU_COMMIT=$(git -C "$work/src/pve-kernel" ls-tree -r HEAD 2>/dev/null \
+    | awk '$1=="160000" && $4 ~ /ubuntu/ {print $3; exit}')
+  [ -z "$UBUNTU_COMMIT" ] && UBUNTU_COMMIT=$(git -C "$work/src/pve-kernel" ls-tree -r HEAD 2>/dev/null \
+    | awk '$1=="160000"{print $3; exit}')
+  [ -n "$UBUNTU_COMMIT" ] || { echo "Could not read ubuntu-kernel submodule commit; tree gitlinks:" >&2; git -C "$work/src/pve-kernel" ls-tree -r HEAD 2>/dev/null | awk '$1=="160000"' >&2; exit 1; }
   echo "Linked ubuntu-kernel commit: $UBUNTU_COMMIT"
 fi
 echo "Fetching ubuntu-kernel $UBUNTU_COMMIT ..."
