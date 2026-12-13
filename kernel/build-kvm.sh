@@ -148,7 +148,8 @@ echo "Kernel source: $KSRC"
 cd "$KSRC"
 if [ -n "${KERNEL_CONFIG:-}" ]; then
   [ -s "$KERNEL_CONFIG" ] || { echo "KERNEL_CONFIG is missing or empty: $KERNEL_CONFIG" >&2; exit 1; }
-  cp "$KERNEL_CONFIG" .config
+  # In offline mode KERNEL_CONFIG is already $KSRC/.config; don't copy a file onto itself.
+  [ "$KERNEL_CONFIG" -ef .config ] || cp "$KERNEL_CONFIG" .config
 elif [ -f "/boot/config-$KREL" ]; then
   cp "/boot/config-$KREL" .config
 elif [ -f "/lib/modules/$KREL/build/.config" ]; then
@@ -179,7 +180,7 @@ if scripts/config --state MODVERSIONS 2>/dev/null | grep -qx y; then
     echo "install the exact proxmox-headers-$KREL package or provide its Module.symvers" >&2
     exit 1
   }
-  cp "$symvers" Module.symvers
+  [ "$symvers" -ef Module.symvers ] || cp "$symvers" Module.symvers
 fi
 
 # --- apply the open anti-detection edits -----------------------------------------------
