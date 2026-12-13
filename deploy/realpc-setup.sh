@@ -6,8 +6,10 @@
 #
 # Modes: check | normal | strong | update | configvm | rollback
 #   normal   Install QEMU with host-sensors, OVMF and ACPI files.
-#   strong   Install userspace and the open kvm.ko. Use a verified prebuilt module
-#            by default, or --kvm-build to build for the exact running kernel.
+#   strong   Install userspace and the open kvm.ko. By default it auto-selects by the
+#            RUNNING kernel: a verified prebuilt module if the release ships one for it,
+#            otherwise an on-host build for the exact running kernel (needs deb-src).
+#            Force with --kvm-prebuilt or --kvm-build.
 #   update   Download a release and update the mode recorded by a previous
 #            successful normal/strong installation. VM configs are untouched.
 #   configvm Install ACPI files and replace the VM args line.
@@ -82,7 +84,7 @@ CFG_SOURCE_ASSET="SOURCE-COMMIT"
 
 set -uo pipefail
 
-SCRIPT_VERSION="1.18.0"  # shown at startup; bump on every change to this script
+SCRIPT_VERSION="1.19.0"  # shown at startup; bump on every change to this script
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SELF_NAME%.*}"
@@ -90,6 +92,7 @@ SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SEL
 REPO="$CFG_REPO"; MODE="$CFG_MODE"; RELEASE="$CFG_RELEASE"; WORKDIR="$CFG_WORKDIR"
 DOWNLOAD="$CFG_DOWNLOAD"; LOG="$CFG_LOG"; LOGFILE="$CFG_LOGFILE"; VMID="$CFG_VMID"
 YES="$CFG_YES"; CPU_MODEL=""; HOST_SOCKET=""; KSRC="$CFG_KSRC"; KVM_BUILD="$CFG_KVM_BUILD"
+KVM_BUILD_FORCED=0   # 1 once the user pins the kvm.ko source with --kvm-prebuilt/--kvm-build/--ksrc
 SKIP_DISK_SIZE="$CFG_SKIP_DISK_SIZE"; ALLOW_FOREIGN_PKG="$CFG_ALLOW_FOREIGN_PKG"
 HOST_SENSORS="$CFG_HOST_SENSORS"; PMU_ON="$CFG_PMU"; CLOAK="$CFG_CLOAK"; DSE="$CFG_DSE"; CPU_PM="$CFG_CPU_PM"; SKIN="$CFG_SKIN"
 AST_VGA="$CFG_AST_VGA"; AST_VGA_TRACE="$CFG_AST_VGA_TRACE"; VMVGA="$CFG_VMVGA"; STD_GRAPHICS="$CFG_STD_GRAPHICS"
@@ -132,8 +135,10 @@ Options:
                     emulator off the vCPU cores, governor=performance; cores stay shareable).
   --skip-disk-size  configvm: skip exact real-SSD disk sizing (TESTING; capacity stays a
                     round VM-tell). Lets configvm finish on block storage (LVM-thin).
-  --kvm-prebuilt    Use the release kvm.ko for the exact running kernel (default)
-  --kvm-build       Build kvm.ko on this host instead of using a prebuilt module
+  --kvm-prebuilt    Force the release prebuilt kvm.ko for the running kernel (fail if absent).
+                    Default (no flag) auto-selects: prebuilt if shipped for the running
+                    kernel, else an on-host build for it.
+  --kvm-build       Force building kvm.ko on this host for the running kernel (needs deb-src)
   --ksrc PATH       Kernel source tree matching the running kernel; implies --kvm-build
   --yes, -y         Skip confirmation prompts
   -h, --help        Show this help
@@ -173,9 +178,9 @@ while [[ $# -gt 0 ]]; do
     --vmvga) VMVGA=1; shift ;;
     --std-graphics) STD_GRAPHICS=1; shift ;;
     --skin) SKIN="${2:?missing value for --skin}"; shift 2 ;;
-    --kvm-prebuilt) KVM_BUILD=0; shift ;;
-    --kvm-build) KVM_BUILD=1; shift ;;
-    --ksrc) KSRC="${2:?missing value for --ksrc}"; KVM_BUILD=1; shift 2 ;;
+    --kvm-prebuilt) KVM_BUILD=0; KVM_BUILD_FORCED=1; shift ;;
+    --kvm-build) KVM_BUILD=1; KVM_BUILD_FORCED=1; shift ;;
+    --ksrc) KSRC="${2:?missing value for --ksrc}"; KVM_BUILD=1; KVM_BUILD_FORCED=1; shift 2 ;;
     --yes|-y) YES=1; shift ;;
     --skip-disk-size) SKIP_DISK_SIZE=1; shift ;;
     --cpu-pm) CPU_PM=1; shift ;;
@@ -497,6 +502,25 @@ preserve_existing_packages(){
 prebuilt_kvm_asset(){ printf 'kvm-%s.ko' "$1"; }
 prebuilt_kvm_info_asset(){ printf 'kvm-%s.modinfo' "$1"; }
 
+# Called when strong mode wants a prebuilt kvm.ko but the release ships none for the running
+# kernel (e.g. the host was switched to 6.5 for GVT-g while the release prebuilt is 7.0.14).
+# Unless the user pinned the source explicitly, fall back to building on this host for the
+# running kernel. build-kvm.sh obtains the matching source via `apt-get source` (deb-src).
+kvm_autoselect_build(){
+  local rel=$1 free
+  if [[ "$KVM_BUILD_FORCED" == 1 ]]; then
+    die "No prebuilt kvm.ko for the running kernel $rel in this release. Re-run with --kvm-build to build it on this host (requires Proxmox deb-src enabled), or boot the kernel the release was built for."
+  fi
+  warn "No prebuilt kvm.ko for the running kernel $rel in this release; building on this host for $rel."
+  warn "On-host build needs Proxmox kernel deb-src enabled (apt-get source proxmox-kernel-$rel)."
+  KVM_BUILD=1
+  # strong_preflight skipped the build free-space guard when it ran in prebuilt mode; enforce it now.
+  free="$(df -Pk "$WORKDIR" | awk 'NR==2 {print $4}')"
+  [[ "$free" =~ ^[0-9]+$ ]] || die "Cannot determine free space in $WORKDIR for the on-host build"
+  (( free >= CFG_MIN_FREE_MB * 1024 )) \
+    || die "On-host kvm.ko build needs at least ${CFG_MIN_FREE_MB} MiB free in $WORKDIR (have $((free/1024)) MiB)"
+}
+
 fetch_assets(){
   local asset_mode=${1:-$MODE}
   mkdir -p "$WORKDIR" || die "Cannot create $WORKDIR"
@@ -561,6 +585,8 @@ PY
           dl "$u" "$WORKDIR/$kvm_asset"; dl "$info_url" "$WORKDIR/$kvm_info"
         elif [[ -n "$u" || -n "$info_url" ]]; then
           die "Release has an incomplete prebuilt KVM asset pair for $rel"
+        else
+          kvm_autoselect_build "$rel"
         fi
       fi
     fi
@@ -581,6 +607,8 @@ PY
     if [[ -f "$WORKDIR/$kvm_asset" || -f "$WORKDIR/$kvm_info" ]]; then
       verify_assets "$WORKDIR" "$kvm_asset" "$kvm_info" \
         || die "Prebuilt KVM assets failed SHA-256 verification"
+    else
+      kvm_autoselect_build "$rel"
     fi
   fi
   RESOLVED_COMMIT="$(tr -d '[:space:]' < "$WORKDIR/$CFG_SOURCE_ASSET")"

@@ -86,6 +86,26 @@ void kvm_vcpu_after_set_cpuid(struct kvm_vcpu *vcpu)
 '''
 
 
+# Kernel 6.5 layout: kvm_vcpu_after_set_cpuid is `static void`, has no per-vCPU cpu_caps array,
+# and declares only `best` (no i/entry). The injector must anchor on guest_supported_xcr0 and
+# bring its own loop locals in a nested scope.
+CPUID_AFTER_SET_FIXTURE_65 = r'''
+static void kvm_vcpu_after_set_cpuid(struct kvm_vcpu *vcpu)
+{
+	struct kvm_lapic *apic = vcpu->arch.apic;
+	struct kvm_cpuid_entry2 *best;
+
+	best = kvm_find_cpuid_entry(vcpu, 1);
+	if (best && apic)
+		kvm_apic_set_version(vcpu);
+
+	vcpu->arch.guest_supported_xcr0 =
+		cpuid_get_supported_xcr0(vcpu->arch.cpuid_entries, vcpu->arch.cpuid_nent);
+	kvm_update_pv_runtime(vcpu);
+}
+'''
+
+
 class InjectorTest(unittest.TestCase):
     def run_patch(self, script, source, cpuid_source=CPUID_AFTER_SET_FIXTURE):
         with tempfile.TemporaryDirectory() as tmp:
@@ -146,6 +166,24 @@ class InjectorTest(unittest.TestCase):
         self.assertIn("entry->function == KVM_CPUID_FEATURES", cpuid)
         # The marker is detected before the gated hiding runs.
         self.assertLess(cpuid.index("realpc_cloak_marker"), cpuid.index("best->ecx &= ~BIT(31);"))
+
+    def test_antidetect_cpuid_strip_works_on_kernel_65_layout(self):
+        # 6.5 has no cpu_caps memset anchor; the injector must fall back to guest_supported_xcr0
+        # and still compile (it declares its own i/entry in a nested scope -- the function only
+        # declares `best`). This guards the kernel-6.5 build path (GVT-g host).
+        proc, _, cpuid = self.run_patch(ANTIDETECT, X86_FIXTURE, CPUID_AFTER_SET_FIXTURE_65)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("realpc_cloak_marker", cpuid)
+        self.assertIn("entry->function == 0x4F4C5043", cpuid)
+        self.assertIn("best->ecx &= ~BIT(31);", cpuid)
+        self.assertIn("entry->function == KVM_CPUID_SIGNATURE", cpuid)
+        # Inserted after the function's declarations, before the 6.5 anchor statement.
+        self.assertLess(cpuid.index("realpc_cloak_marker"),
+                        cpuid.index("vcpu->arch.guest_supported_xcr0 ="))
+        # Brings its own loop locals, since 6.5 does not declare i/entry in this function.
+        self.assertIn("struct kvm_cpuid_entry2 *entry, *best;", cpuid)
+        # Still a single application (idempotence marker present exactly once).
+        self.assertEqual(cpuid.count("realpc_cloak_marker"), 1)
 
     def test_antidetect_sets_dr6_b0_on_singlestep_for_cloaked_vm(self):
         # T3: kvm_vcpu_do_singlestep must fold the matching guest code-breakpoint bits into the

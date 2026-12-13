@@ -510,11 +510,21 @@ else:
     function_pos = cpuid.find(signature)
     if function_pos < 0:
         raise SystemExit("Cannot find kvm_vcpu_after_set_cpuid")
-    anchor = "\tmemset(vcpu->arch.cpu_caps, 0, sizeof(vcpu->arch.cpu_caps));"
-    anchor_pos = cpuid.find(anchor, function_pos)
-    if anchor_pos < 0:
+    # Kernel-version-independent anchor: 7.0.x zeroes cpu_caps here, 6.5 (no cpu_caps) assigns
+    # guest_supported_xcr0. Both sit right after the function's local declarations.
+    anchor = next((c for c in (
+        "\tmemset(vcpu->arch.cpu_caps, 0, sizeof(vcpu->arch.cpu_caps));",
+        "\tvcpu->arch.guest_supported_xcr0 =",
+    ) if cpuid.find(c, function_pos) >= 0), None)
+    if anchor is None:
         raise SystemExit("Cannot find kvm_vcpu_after_set_cpuid initialization anchor")
+    anchor_pos = cpuid.find(anchor, function_pos)
     marker = (
+        # Own scope with our own locals: 6.5 declares only `best` in this function; declaring
+        # i/entry here compiles on both kernels (harmless shadow on 7.0.x; no -Wshadow in KVM).
+        "\t{\n"
+        "\tint i;\n"
+        "\tstruct kvm_cpuid_entry2 *entry;\n"
         "\t/* realpc_dse_marker: QEMU adds CPUID leaf " + MARKER_FUNCTION + " (eax " + MARKER_EAX
         + ") only when\n"
         "\t * the per-VM realpc-dse property is set. Record the VM for the DSE write-zero, then\n"
@@ -530,6 +540,7 @@ else:
         "\t\t\ti--;\n"
         "\t\t\tcontinue;\n"
         "\t\t}\n"
+        "\t}\n"
         "\t}\n"
         "\n"
     )

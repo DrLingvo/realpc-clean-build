@@ -13,9 +13,23 @@ class PrebuiltKvmRecipeTests(unittest.TestCase):
         self.assertIn('CFG_KVM_BUILD=0', setup)
         self.assertIn('--kvm-prebuilt) KVM_BUILD=0', setup)
         self.assertIn('--kvm-build) KVM_BUILD=1', setup)
-        self.assertIn('KVM_BUILD=1; shift 2', setup)
+        self.assertIn('KSRC="${2:?missing value for --ksrc}"; KVM_BUILD=1; KVM_BUILD_FORCED=1; shift 2', setup)
         self.assertIn('if [[ "$KVM_BUILD" == 1 ]]; then build_install_module; else prebuilt_install_module; fi', setup)
         self.assertIn('if [[ "$KVM_BUILD" == 1 ]]; then\n    local free;', setup)
+
+    def test_installer_autoselects_build_when_no_prebuilt_for_running_kernel(self):
+        # Default (no --kvm-* flag) must build on-host when the release ships no prebuilt for
+        # the running kernel -- the kernel-6.5 (GVT-g) path -- but a forced --kvm-prebuilt fails.
+        setup = self.read("deploy/realpc-setup.sh")
+        # Both asset-resolution branches (download and local) hand off to the autoselect helper.
+        self.assertEqual(setup.count('kvm_autoselect_build "$rel"'), 2)
+        self.assertIn('kvm_autoselect_build(){', setup)
+        # A pinned --kvm-prebuilt (forced) refuses rather than silently building.
+        self.assertIn('if [[ "$KVM_BUILD_FORCED" == 1 ]]; then', setup)
+        self.assertIn('--kvm-prebuilt) KVM_BUILD=0; KVM_BUILD_FORCED=1', setup)
+        # The fallback flips to an on-host build and re-checks build free space.
+        self.assertIn('KVM_BUILD=1\n', setup)
+        self.assertIn('On-host kvm.ko build needs at least', setup)
 
     def test_prebuilt_abi_is_fail_closed(self):
         setup = self.read("deploy/realpc-setup.sh")

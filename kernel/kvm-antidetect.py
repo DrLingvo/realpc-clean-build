@@ -308,11 +308,24 @@ if "realpc_cloak_marker" not in cpuid:
     function_pos = cpuid.find(signature)
     if function_pos < 0:
         raise SystemExit("Cannot find kvm_vcpu_after_set_cpuid")
-    anchor = "\tmemset(vcpu->arch.cpu_caps, 0, sizeof(vcpu->arch.cpu_caps));"
-    anchor_pos = cpuid.find(anchor, function_pos)
-    if anchor_pos < 0:
+    # Insert after the function's local declarations, before the first state-setup statement.
+    # The exact statement there differs by kernel: 7.0.x zeroes the per-vCPU cpu_caps array;
+    # 6.5 has no cpu_caps and instead assigns guest_supported_xcr0. Try each -- both sit right
+    # after the declarations, so inserting before them keeps declarations-before-statements.
+    anchor = next((c for c in (
+        "\tmemset(vcpu->arch.cpu_caps, 0, sizeof(vcpu->arch.cpu_caps));",
+        "\tvcpu->arch.guest_supported_xcr0 =",
+    ) if cpuid.find(c, function_pos) >= 0), None)
+    if anchor is None:
         raise SystemExit("Cannot find kvm_vcpu_after_set_cpuid initialization anchor")
+    anchor_pos = cpuid.find(anchor, function_pos)
     patch = (
+        # Own scope with our own locals: 6.5's kvm_vcpu_after_set_cpuid declares only `best`,
+        # while 7.0.x also has `i`/`entry`. Declaring them here compiles on both (a harmless
+        # shadow on 7.0.x; KVM is not built with -Wshadow).
+        "\t{\n"
+        "\tint i;\n"
+        "\tstruct kvm_cpuid_entry2 *entry, *best;\n"
         "\t/* realpc_cloak_marker: QEMU adds CPUID leaf " + MARKER_FUNCTION + " (eax " + MARKER_EAX
         + ") only when\n"
         "\t * the per-VM realpc-cloak property is set. Record the VM, then strip the marker so the\n"
@@ -354,6 +367,7 @@ if "realpc_cloak_marker" not in cpuid:
         "\t\t\t\ti--;\n"
         "\t\t\t}\n"
         "\t\t}\n"
+        "\t}\n"
         "\t}\n"
         "\n"
     )
