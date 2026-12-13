@@ -86,20 +86,24 @@ fetch_exact_commit(){   # dir url commit
   echo "Could not fetch pinned commit $commit from $url" >&2; return 1
 }
 
-# Discover the pve-kernel release commit for PKGVER when it is not pinned above. pve-kernel tags
-# each release; the tag's debian/changelog top version equals PKGVER.
+# Discover the pve-kernel release commit for this kernel when it is not pinned above. Proxmox
+# tags each kernel release; the scheme is "<suite>-<krel>" (e.g. bookworm-6.5.13-6-pve) or the
+# newer "proxmox-kernel-<krel>". Query the exact tag refs by name (robust even when a full tag
+# listing is truncated), preferring the peeled object id for annotated tags.
 discover_pve_commit(){
-  echo "Discovering pve-kernel release for $PKGVER ..." >&2
-  local tags tag sha
-  tags=$(git ls-remote --tags "$PVE_URL" 2>/dev/null || true)
-  echo "----- pve-kernel tags (for reference) -----" >&2
-  echo "$tags" | awk '{print $2}' | sed 's,refs/tags/,,; s,\^{},,' | sort -u | tail -60 >&2
-  echo "-------------------------------------------" >&2
-  # Try the tag whose name contains the exact package version.
-  for tag in $(echo "$tags" | awk '{print $2}' | sed 's,\^{},,' | grep -F "$PKGVER" | sort -u); do
-    sha=$(echo "$tags" | awk -v t="$tag" '$2==t || $2==t"^{}" {print $1}' | tail -1)
-    [ -n "$sha" ] && { echo "$sha"; return 0; }
+  echo "Discovering pve-kernel release tag for $KREL ..." >&2
+  local cand sha
+  for cand in "${SUITE}-${KREL}" "proxmox-kernel-${KREL}" "pve-kernel-${KREL}"; do
+    sha=$(git ls-remote "$PVE_URL" "refs/tags/${cand}^{}" 2>/dev/null | awk 'NR==1{print $1}')
+    [ -z "$sha" ] && sha=$(git ls-remote "$PVE_URL" "refs/tags/${cand}" 2>/dev/null | awk 'NR==1{print $1}')
+    if [ -n "$sha" ]; then
+      echo "Matched tag $cand -> $sha" >&2
+      echo "$sha"; return 0
+    fi
   done
+  echo "No pve-kernel tag matched for $KREL. Tried: ${SUITE}-${KREL}, proxmox-kernel-${KREL}, pve-kernel-${KREL}" >&2
+  echo "----- available pve-kernel tags (reference) -----" >&2
+  git ls-remote --tags "$PVE_URL" 2>/dev/null | awk '{print $2}' | sed 's,refs/tags/,,; s,\^{},,' | sort -u >&2
   return 1
 }
 
