@@ -90,46 +90,62 @@ class PrebuiltKvmRecipeTests(unittest.TestCase):
         self.assertNotIn('REFUSING: vermagic differs from the installed kvm.ko', installer)
         self.assertIn('REFUSING: wrong kernel release', installer)
 
-    def test_ci_pins_signed_kernel_packages_and_host_abi_hashes(self):
+    def test_container_builds_offline_from_vendored_tree(self):
+        # container-kvm.sh builds one kernel's module OFFLINE from vendor/<KREL>/tree -- no
+        # kernel source fetch, no pinned commits, no deb download here.
         ci = self.read("ci/container-kvm.sh")
-        self.assertIn('KREL=7.0.14-6-pve', ci)
-        self.assertIn('PKGVER=7.0.14-6', ci)
-        self.assertIn('EXPECTED_CONFIG_SHA256=d7d7c2ae6b96aa04adfc16b1262269a951a0dd33a945eab4cf2fa6937469e5f7', ci)
-        self.assertIn('EXPECTED_SYMVERS_SHA256=0e39472916fa6286519fe1c8cd39740535f31140a1145e16f0e07fd62ed87f9d', ci)
-        self.assertIn('Signed-By: $keyring', ci)
-        self.assertIn('proxmox-archive-keyring-trixie.gpg', ci)
-        self.assertIn('136673be77aba35dcce385b28737689ad64fd785a797e57897589aed08db6e45', ci)
-        self.assertIn('proxmox-kernel-$KREL=$PKGVER', ci)
-        self.assertIn('proxmox-headers-$KREL=$PKGVER', ci)
-        self.assertIn('REALPC_FORCE_GIT=1', ci)
+        self.assertIn(': "${KREL:?', ci)
+        self.assertIn('vendor/$KREL/tree', ci)
+        self.assertIn('REALPC_VENDOR_DIR="$PWD/vendor"', ci)
+        self.assertIn('bash kernel/build-kvm.sh', ci)
+        self.assertIn('kvm-$KREL.ko', ci)
+        self.assertIn('REALPC_CONFIG_SHA256=%s', ci)
+        self.assertNotIn('apt-get source', ci)       # no source fetch in the build container
+        self.assertNotIn('REALPC_FORCE_GIT', ci)
 
-    def test_build_produces_and_uploads_the_prebuilt_module(self):
+    def test_vendor_workflow_pins_signed_packages_and_patched_sources(self):
+        # The one-time vendoring (not the build) is where the signed-package pins live.
+        vend = self.read("ci/vendor-kernel.sh")
+        self.assertIn('proxmox-kernel-$KREL=$PKGVER', vend)
+        self.assertIn('proxmox-headers-$KREL=$PKGVER', vend)
+        self.assertIn('136673be77aba35dcce385b28737689ad64fd785a797e57897589aed08db6e45', vend)
+        self.assertIn('proxmox-archive-keyring-trixie.gpg', vend)
+        self.assertIn('apt-get source', vend)          # patched kvm sources (quilt-applied)
+        self.assertIn('arch/x86/kvm', vend)
+        self.assertIn('virt/kvm', vend)
+        self.assertIn('/tree', vend)
+        wf = self.read(".github/workflows/vendor-kernel.yml")
+        self.assertIn('7.0.14-6-pve', wf)
+        self.assertIn('6.5.13-6-pve', wf)
+        self.assertIn('lfs: true', wf)
+
+    def test_build_matrix_builds_offline_per_kernel(self):
         build = self.read(".github/workflows/build.yml")
         self.assertNotIn("- 'kernel/**'", build)
-        self.assertIn('name: out-kvm', build)
+        self.assertIn('krel: [7.0.14-6-pve, 6.5.13-6-pve]', build)
+        self.assertIn('lfs: true', build)
+        self.assertIn('vendor/${{ matrix.krel }}/tree', build)
         self.assertIn('debian:trixie bash ci/container-kvm.sh', build)
-        self.assertIn('out/kvm-*.ko', build)
-        self.assertIn('out/kvm-*.modinfo', build)
-        self.assertIn('sha256sum -c SHA256SUMS.kvm', build)
+        self.assertIn('name: out-kvm-${{ matrix.krel }}', build)
 
-    def test_release_requires_matching_prebuilt_assets(self):
+    def test_release_accepts_one_or_more_prebuilt_modules(self):
         release = self.read(".github/workflows/release.yml")
         self.assertIn('kvm=(dist/kvm-*.ko)', release)
         self.assertIn('kvm_info=(dist/kvm-*.modinfo)', release)
-        self.assertIn('Expected exactly one prebuilt KVM module', release)
+        self.assertIn('Expected at least one prebuilt KVM module', release)
+        self.assertIn('"${#kvm[@]}" -eq "${#kvm_info[@]}"', release)
         self.assertIn('"${kvm[@]}" "${kvm_info[@]}"', release)
-        self.assertIn('Kernel recipes differ; prebuilt KVM reuse is forbidden', release)
-        self.assertIn('KVM-RECIPE-SHA256', release)
 
-    def test_kernel_builder_supports_ci_without_changing_host_default(self):
+    def test_kernel_builder_offline_branch_and_fallback(self):
         build = self.read("kernel/build-kvm.sh")
         self.assertIn('KREL=${KREL:-$(uname -r)}', build)
+        self.assertIn('REALPC_VENDOR_DIR', build)
+        self.assertIn('$REALPC_VENDOR_DIR/$KREL/tree', build)
         self.assertIn('KERNEL_CONFIG', build)
         self.assertIn('MODULE_SYMVERS', build)
+        # The pinned-git fetch stays only as a fallback for a not-yet-vendored kernel.
         self.assertIn('d4439e71d7865ecaa01a48033f96ff8ac1df16f8', build)
         self.assertIn('660d1f05673c4e02cc3c2c056afc0dc14c0075f0', build)
-        recipe = self.read("tools/source-hash.sh")
-        self.assertIn('ci/container-(build|kvm)', recipe)
 
 
 if __name__ == '__main__':

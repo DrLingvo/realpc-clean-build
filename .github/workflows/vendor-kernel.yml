@@ -1,0 +1,102 @@
+name: vendor-kernel
+
+# One-time (per kernel) fetch that commits the MINIMAL offline build inputs into vendor/<KREL>/.
+# After this, build.yml builds kvm.ko offline from the repo. Dispatch with a blank krel to vendor
+# every known kernel, or pass a specific krel/pkgver to (re)vendor just one.
+on:
+  workflow_dispatch:
+    inputs:
+      krel:
+        description: 'kernel release to vendor (blank = all known)'
+        required: false
+      pkgver:
+        description: 'package version for that krel (required with krel)'
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vendor-kernel-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  vendor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      max-parallel: 1          # commits are sequential; avoid racing pushes to the branch
+      fail-fast: false
+      matrix:
+        include:
+          - { krel: 7.0.14-6-pve, pkgver: 7.0.14-6 }
+          - { krel: 6.5.13-6-pve, pkgver: 6.5.13-6 }
+    steps:
+      - name: Decide whether this matrix entry runs
+        id: gate
+        run: |
+          want='${{ github.event.inputs.krel }}'
+          if [ -n "$want" ] && [ "$want" != '${{ matrix.krel }}' ]; then
+            echo "run=0" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=1" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve pkgver (explicit input overrides the matrix default)
+        id: ver
+        if: steps.gate.outputs.run == '1'
+        run: |
+          pv='${{ matrix.pkgver }}'
+          in_krel='${{ github.event.inputs.krel }}'
+          in_pv='${{ github.event.inputs.pkgver }}'
+          if [ -n "$in_krel" ] && [ "$in_krel" = '${{ matrix.krel }}' ] && [ -n "$in_pv" ]; then
+            pv="$in_pv"
+          fi
+          echo "pkgver=$pv" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v5
+        if: steps.gate.outputs.run == '1'
+        with:
+          lfs: true
+          ref: ${{ github.ref_name }}
+
+      - name: Free disk space on the runner
+        if: steps.gate.outputs.run == '1'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+          sudo docker image prune -af >/dev/null || true
+          df -h /
+
+      - name: Vendor the offline build tree for ${{ matrix.krel }}
+        if: steps.gate.outputs.run == '1'
+        env:
+          KREL: ${{ matrix.krel }}
+          PKGVER: ${{ steps.ver.outputs.pkgver }}
+        run: |
+          docker run --rm -e KREL -e PKGVER -v "$PWD":/kit -w /kit \
+            debian:trixie bash ci/vendor-kernel.sh
+
+      - name: Commit vendor/${{ matrix.krel }}
+        if: steps.gate.outputs.run == '1'
+        run: |
+          set -euo pipefail
+          krel='${{ matrix.krel }}'
+          git lfs install --local
+          sudo chown -R "$(id -u):$(id -g)" out-vendor
+          rm -rf "vendor/$krel"
+          mkdir -p "vendor/$krel"
+          cp -a "out-vendor/$krel/." "vendor/$krel/"
+          rm -rf out-vendor
+          git config user.name 'realpc-ci'
+          git config user.email 'realpc-ci@users.noreply.github.com'
+          git add .gitattributes "vendor/$krel"
+          if git diff --cached --quiet; then
+            echo "vendor/$krel unchanged; nothing to commit"
+            exit 0
+          fi
+          git commit -m "vendor: offline kvm build tree for $krel"
+          for attempt in 1 2 3; do
+            git pull --rebase origin '${{ github.ref_name }}' && \
+            git push origin "HEAD:${{ github.ref_name }}" && break
+            echo "push attempt $attempt failed; retrying"; sleep 5
+          done

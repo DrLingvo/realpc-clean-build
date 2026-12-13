@@ -101,8 +101,24 @@ jobs:
   kvm:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        # Build one prebuilt module per supported kernel, OFFLINE from vendor/<krel>/tree.
+        # Add a kernel here (and vendor it via the vendor-kernel workflow) to ship a module for it.
+        krel: [7.0.14-6-pve, 6.5.13-6-pve]
     steps:
       - uses: actions/checkout@v5
+        with:
+          lfs: true
+
+      - name: Ensure the vendored offline tree exists for ${{ matrix.krel }}
+        run: |
+          if [ ! -d "vendor/${{ matrix.krel }}/tree" ]; then
+            echo "::error::vendor/${{ matrix.krel }}/tree is missing. Run the vendor-kernel workflow for ${{ matrix.krel }} before building." >&2
+            exit 1
+          fi
+          git lfs pull --include="vendor/${{ matrix.krel }}/**" || true
 
       - name: Free disk space on the runner
         run: |
@@ -110,26 +126,27 @@ jobs:
           sudo docker image prune -af >/dev/null
           df -h /
 
-      - name: Build prebuilt KVM for the pinned Proxmox kernel
+      - name: Build prebuilt KVM offline for ${{ matrix.krel }}
+        env:
+          KREL: ${{ matrix.krel }}
         run: |
-          docker run --rm -v "$PWD":/kit -w /kit \
+          docker run --rm -e KREL -v "$PWD":/kit -w /kit \
             debian:trixie bash ci/container-kvm.sh
 
       - name: Verify prebuilt KVM metadata and checksums
         run: |
-          test -s out/kvm-7.0.14-6-pve.ko
-          test -s out/kvm-7.0.14-6-pve.modinfo
-          grep -F 'REALPC_CONFIG_SHA256=d7d7c2ae6b96aa04adfc16b1262269a951a0dd33a945eab4cf2fa6937469e5f7' \
-            out/kvm-7.0.14-6-pve.modinfo
-          grep -F 'REALPC_MODULE_SYMVERS_SHA256=0e39472916fa6286519fe1c8cd39740535f31140a1145e16f0e07fd62ed87f9d' \
-            out/kvm-7.0.14-6-pve.modinfo
+          krel='${{ matrix.krel }}'
+          test -s "out/kvm-$krel.ko"
+          test -s "out/kvm-$krel.modinfo"
+          grep -Eq "^REALPC_CONFIG_SHA256=[0-9a-f]{64}$" "out/kvm-$krel.modinfo"
+          grep -Eq "^REALPC_MODULE_SYMVERS_SHA256=[0-9a-f]{64}$" "out/kvm-$krel.modinfo"
+          grep -Fq "REALPC_KERNEL_RELEASE=$krel" "out/kvm-$krel.modinfo"
           (cd out && sha256sum -c SHA256SUMS.kvm)
 
       - uses: actions/upload-artifact@v5
         with:
-          name: out-kvm
+          name: out-kvm-${{ matrix.krel }}
           path: |
             out/kvm-*.ko
             out/kvm-*.modinfo
-            out/SHA256SUMS.kvm
           if-no-files-found: error

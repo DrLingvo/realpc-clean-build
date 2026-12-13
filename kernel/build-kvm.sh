@@ -98,6 +98,27 @@ fetch_pinned_source(){
   KSRC=$prepared
 }
 
+# --- offline: build from the vendored-in-repo source tree for $KREL (no network) ---------
+# REALPC_VENDOR_DIR points at the repo's vendor/ directory. vendor/<KREL>/tree is a prepared,
+# ready-to-build source tree (Proxmox headers build tree overlaid with the patched kvm sources
+# under arch/x86/kvm + virt/kvm, plus .config and Module.symvers). This is what makes the build
+# reproducible and offline -- nothing is fetched. The pinned-git / apt-get source paths below
+# remain only as a fallback for a kernel that has not been vendored yet.
+if [ -z "${KSRC:-}" ] && [ -n "${REALPC_VENDOR_DIR:-}" ] && [ -d "$REALPC_VENDOR_DIR/$KREL/tree" ]; then
+  vsrc="$REALPC_VENDOR_DIR/$KREL"
+  work="/usr/src/realpc-vendor-$KREL"
+  echo "Kernel source: vendored (offline) in $vsrc/tree"
+  rm -rf -- "$work"; mkdir -p "$work"
+  cp -a "$vsrc/tree/." "$work/"
+  KSRC="$work"
+  # Prefer the vendored config/Module.symvers so the ABI matches exactly, without /boot or /lib.
+  [ -z "${KERNEL_CONFIG:-}" ] && [ -s "$work/.config" ] && KERNEL_CONFIG="$work/.config"
+  [ -z "${MODULE_SYMVERS:-}" ] && [ -s "$work/Module.symvers" ] && MODULE_SYMVERS="$work/Module.symvers"
+  # The Proxmox headers tree is already prepared for external module builds, so skip the heavy
+  # (and source-tree-dependent) `make prepare modules_prepare`.
+  REALPC_PREPARED=1
+fi
+
 # --- locate kernel source matching $KREL ------------------------------------------------
 if [ -z "${KSRC:-}" ]; then
   pkg="proxmox-kernel-${KREL}"
@@ -179,7 +200,11 @@ if [ "${VM_EXIT_JITTER:-0}" = "1" ]; then
 fi
 
 # --- build just the kvm modules --------------------------------------------------------
-make prepare modules_prepare -j"$(nproc)"
+# A vendored Proxmox headers tree is already prepared; preparing it again needs a full source
+# tree and would fail. A freshly fetched full source tree still needs the prepare step.
+if [ "${REALPC_PREPARED:-0}" != 1 ]; then
+  make prepare modules_prepare -j"$(nproc)"
+fi
 make -j"$(nproc)" M=arch/x86/kvm
 
 out="$here/out"; mkdir -p "$out"

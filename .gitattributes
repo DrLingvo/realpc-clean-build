@@ -1,0 +1,6 @@
+# The vendored offline kernel build trees (Proxmox headers tree + overlaid kvm sources + config
+# + Module.symvers) are large and binary-ish; keep them out of the main git history via LFS.
+# The small human-auditable kvm-review/*.c copies are NOT matched here, so they stay normal,
+# diffable git text.
+vendor/**/tree/** filter=lfs diff=lfs merge=lfs -text
+vendor/**/Module.symvers filter=lfs diff=lfs merge=lfs -text

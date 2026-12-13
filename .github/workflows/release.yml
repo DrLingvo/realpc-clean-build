@@ -128,8 +128,13 @@ jobs:
           kvm_info=(dist/kvm-*.modinfo)
           [ "${#qemu[@]}" -eq 1 ] || { echo "Expected exactly one QEMU amd64 package" >&2; exit 1; }
           [ "${#ovmf[@]}" -eq 1 ] || { echo "Expected exactly one OVMF package" >&2; exit 1; }
-          [ "${#kvm[@]}" -eq 1 ] || { echo "Expected exactly one prebuilt KVM module" >&2; exit 1; }
-          [ "${#kvm_info[@]}" -eq 1 ] || { echo "Expected exactly one prebuilt KVM metadata file" >&2; exit 1; }
+          # One prebuilt module per supported kernel (built by the kvm build matrix). At least
+          # one, and every kvm-<krel>.ko must have its matching kvm-<krel>.modinfo.
+          [ "${#kvm[@]}" -ge 1 ] || { echo "Expected at least one prebuilt KVM module" >&2; exit 1; }
+          [ "${#kvm[@]}" -eq "${#kvm_info[@]}" ] || { echo "Each prebuilt KVM module needs a matching .modinfo" >&2; exit 1; }
+          for ko in "${kvm[@]}"; do
+            [ -s "${ko%.ko}.modinfo" ] || { echo "Missing .modinfo for $ko" >&2; exit 1; }
+          done
           for file in ssdt.aml qemu-applied.diff edk2-applied.diff seabios-applied.diff; do
             [ -s "dist/$file" ] || { echo "Missing or empty required artifact: $file" >&2; exit 1; }
           done
@@ -171,8 +176,9 @@ jobs:
           diffs and SHA256SUMS are included.
 
           Transactional install on a Proxmox VE 9 host (downloads and verifies this release):
-            bash realpc-setup.sh --mode normal --release ${{ steps.tag.outputs.name }} --yes
-            bash realpc-setup.sh --mode configvm --vmid VMID --yes
+            bash realpc-setup.sh --mode install --vmid VMID --release ${{ steps.tag.outputs.name }} --skip-disk-size --yes
+          Later (upgrade or after a kernel change; add --reboot auto for CI/CD):
+            bash realpc-setup.sh --mode update --vmid VMID --skip-disk-size --yes
           Manual rollback:
             bash realpc-setup.sh --mode rollback --yes
 
@@ -181,9 +187,11 @@ jobs:
           directory (/root/realpc by default): it contains the rollback backups.
 
           host-sensors is available on Intel hosts and includes thermal/performance/RAPL MSRs.
-          Strong defaults to a prebuilt kvm.ko only when kernelrelease, vermagic, config and
-          Module.symvers match the host. Unsupported kernels require the explicit --kvm-build
-          fallback. Strong is experimental, affects every VM, and CI artifacts are not boot tests.
+          The kvm.ko is a verified prebuilt built in CI per kernel, installed only when
+          kernelrelease, vermagic, config and Module.symvers match the host. A kernel with no
+          prebuilt in this release stops the install with guidance to add it to the CI matrix.
+          Nothing is built on the host. It is experimental, affects every VM, and CI artifacts
+          are not boot tests.
 
           Detection limits remain: CPUID/VM-exit median latency is still visible on ordinary
           KVM. No release can promise full VM invisibility; run tests/timing_tests on the real
