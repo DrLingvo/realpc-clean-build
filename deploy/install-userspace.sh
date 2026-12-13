@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Compatibility wrapper around the transactional installer.
+# Compatibility wrapper around the transactional installer: a full local install from a
+# directory of release files (userspace + the verified prebuilt kvm.ko for the running kernel).
 #   ./install-userspace.sh /path/to/release/dir
 #   ./install-userspace.sh --revert [/path/to/release/dir]
 set -euo pipefail
@@ -13,4 +14,4 @@ if [ "${1:-}" = --revert ]; then
 fi
 
 dir=${1:?usage: install-userspace.sh <dir with release .deb, .aml, SOURCE-COMMIT and SHA256SUMS>}
-exec bash "$setup" --mode normal --dir "$dir" --download 0 --yes
+exec bash "$setup" --mode install --dir "$dir" --download 0 --yes

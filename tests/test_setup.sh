@@ -474,34 +474,23 @@ EOF
   fi
 ) || { echo "prebuilt KVM identity checks failed" >&2; exit 1; }
 
-# The 8-GiB requirement belongs only to an explicit host build.
+# There is no on-host build, so preflight must NOT probe free disk space. It only gates on
+# CPU vendor, Secure Boot, qm present and no running VMs.
 (
   WORKDIR="$TMP/strong-preflight"; STATE="$WORKDIR/.realpc-state"; mkdir -p "$WORKDIR"
   need_root(){ :; }; cpu_vendor(){ printf intel; }
   mokutil(){ printf 'SecureBoot disabled\n'; }
   qm(){ [[ "$1" == list ]] && printf 'VMID NAME STATUS MEM(MB) BOOTDISK(GB) PID\n'; }
-  df(){
-    printf called >> "$TMP/strong-preflight.df"
-    printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nx 100 0 1024 0%% /\n'
-  }
-  KVM_BUILD=0
+  df(){ printf called >> "$TMP/strong-preflight.df"; printf 'x\n'; }
   strong_preflight >/dev/null
-  [[ ! -e "$TMP/strong-preflight.df" ]] || { echo "prebuilt mode checked build disk space" >&2; exit 1; }
-  KVM_BUILD=1
-  if (strong_preflight >/dev/null 2>&1); then
-    echo "host build accepted insufficient disk space" >&2; exit 1
-  fi
-) || { echo "Strong preflight split failed" >&2; exit 1; }
+  [[ ! -e "$TMP/strong-preflight.df" ]] || { echo "preflight probed disk space (no on-host build exists)" >&2; exit 1; }
+) || { echo "Strong preflight failed" >&2; exit 1; }
 
-# Both installation paths are explicit and cannot silently replace each other.
+# The module is always the verified prebuilt; there is no build path to dispatch to.
 (
-  KVM_BUILD=0
-  build_install_module(){ printf build >> "$TMP/module-dispatch.calls"; }
   prebuilt_install_module(){ printf prebuilt >> "$TMP/module-dispatch.calls"; }
   install_selected_module
-  KVM_BUILD=1
-  install_selected_module
-  [[ $(cat "$TMP/module-dispatch.calls") == prebuiltbuild ]]
+  [[ $(cat "$TMP/module-dispatch.calls") == prebuilt ]]
 ) || { echo "Strong module source dispatch failed" >&2; exit 1; }
 
 # Installation metadata is committed atomically: a failed rename must preserve
@@ -521,101 +510,80 @@ EOF
 commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 YES=1
 
-# A recorded normal installation updates as normal and records provenance.
+# Update always refreshes userspace AND reinstalls the correct prebuilt module, recording
+# provenance under the single internal mode "strong".
 (
-  WORKDIR="$TMP/update-normal"; STATE="$WORKDIR/.realpc-state"; mkdir -p "$WORKDIR"
-  need_root(){ :; }
-  fetch_assets(){ RESOLVED_TAG=build-2; RESOLVED_COMMIT="$commit"; }
-  install_userspace(){ printf 'packages\n' >> "$TMP/update-normal.calls"; }
-  configvm(){ printf 'configvm\n' >> "$TMP/update-normal.calls"; }
-  st_set INSTALL_MODE normal; st_set RELEASE_TAG build-1
-  update_install >/dev/null
-  [[ $(cat "$TMP/update-normal.calls") == packages ]]
-  [[ $(st_get INSTALL_MODE) == normal && $(st_get RELEASE_TAG) == build-2 ]]
-  [[ $(st_get SOURCE_COMMIT) == "$commit" && -z $(st_get KERNEL_RELEASE) ]]
-) || { echo "normal update routing/state failed" >&2; exit 1; }
-
-# The same normal release is a no-op.
-(
-  WORKDIR="$TMP/update-normal-noop"; STATE="$WORKDIR/.realpc-state"; mkdir -p "$WORKDIR"
-  need_root(){ :; }
-  fetch_assets(){ RESOLVED_TAG=build-2; RESOLVED_COMMIT="$commit"; }
-  install_userspace(){ echo "normal no-op reinstalled packages" >&2; exit 1; }
-  st_set INSTALL_MODE normal; st_set RELEASE_TAG build-2
-  update_install >/dev/null
-) || { echo "normal same-release no-op failed" >&2; exit 1; }
-
-# A recorded strong installation updates both userspace and the module.
-(
-  WORKDIR="$TMP/update-strong"; STATE="$WORKDIR/.realpc-state"; mkdir -p "$WORKDIR"
+  WORKDIR="$TMP/update-basic"; STATE="$WORKDIR/.realpc-state"; mkdir -p "$WORKDIR"
   need_root(){ :; }; strong_preflight(){ :; }; verify_prebuilt_assets(){ :; }
   fetch_assets(){ RESOLVED_TAG=build-2; RESOLVED_COMMIT="$commit"; }
-  install_userspace(){ printf 'packages\n' >> "$TMP/update-strong.calls"; }
-  install_selected_module(){ printf 'module\n' >> "$TMP/update-strong.calls"; }
-  configvm(){ printf 'configvm\n' >> "$TMP/update-strong.calls"; }
+  install_userspace(){ printf 'packages\n' >> "$TMP/update-basic.calls"; }
+  install_selected_module(){ printf 'module\n' >> "$TMP/update-basic.calls"; }
+  configvm(){ printf 'configvm\n' >> "$TMP/update-basic.calls"; }
   st_set INSTALL_MODE strong; st_set RELEASE_TAG build-1; st_set KERNEL_RELEASE old-kernel
-  update_install >/dev/null
-  [[ $(cat "$TMP/update-strong.calls") == $'packages\nmodule' ]]
+  VMID=""   # no VM target -> no skin/configvm
+  do_update >/dev/null
+  [[ $(cat "$TMP/update-basic.calls") == $'packages\nmodule' ]]
   [[ $(st_get INSTALL_MODE) == strong && $(st_get RELEASE_TAG) == build-2 ]]
   [[ $(st_get SOURCE_COMMIT) == "$commit" && $(st_get KERNEL_RELEASE) == "$(uname -r)" ]]
-) || { echo "strong update routing/state failed" >&2; exit 1; }
+) || { echo "update routing/state failed" >&2; exit 1; }
 
-# The same strong release on a different running kernel rebuilds only the module.
+# Update repairs drift: even with release and kernel unchanged it reinstalls the module
+# (fixes a kernel switch that left stock kvm loaded). No silent no-op.
 (
-  WORKDIR="$TMP/update-strong-kernel"; STATE="$WORKDIR/.realpc-state"; mkdir -p "$WORKDIR"
+  WORKDIR="$TMP/update-drift"; STATE="$WORKDIR/.realpc-state"; mkdir -p "$WORKDIR"
   need_root(){ :; }; strong_preflight(){ :; }; verify_prebuilt_assets(){ :; }
   fetch_assets(){ RESOLVED_TAG=build-2; RESOLVED_COMMIT="$commit"; }
-  install_userspace(){ printf 'packages\n' >> "$TMP/update-strong-kernel.calls"; }
-  install_selected_module(){ printf 'module\n' >> "$TMP/update-strong-kernel.calls"; }
-  st_set INSTALL_MODE strong; st_set RELEASE_TAG build-2; st_set KERNEL_RELEASE old-kernel
-  update_install >/dev/null
-  [[ $(cat "$TMP/update-strong-kernel.calls") == module ]]
-  [[ $(st_get KERNEL_RELEASE) == "$(uname -r)" && $(st_get RELEASE_TAG) == build-2 ]]
-) || { echo "kernel-aware strong update failed" >&2; exit 1; }
-
-# The same strong release and kernel is a no-op.
-(
-  WORKDIR="$TMP/update-strong-noop"; STATE="$WORKDIR/.realpc-state"; mkdir -p "$WORKDIR"
-  need_root(){ :; }; strong_preflight(){ echo "preflight ran for strong no-op" >&2; exit 1; }
-  fetch_assets(){ RESOLVED_TAG=build-2; RESOLVED_COMMIT="$commit"; }
-  install_userspace(){ echo "strong no-op reinstalled packages" >&2; exit 1; }
-  install_selected_module(){ echo "strong no-op rebuilt module" >&2; exit 1; }
+  install_userspace(){ printf 'packages\n' >> "$TMP/update-drift.calls"; }
+  install_selected_module(){ printf 'module\n' >> "$TMP/update-drift.calls"; }
   st_set INSTALL_MODE strong; st_set RELEASE_TAG build-2; st_set KERNEL_RELEASE "$(uname -r)"
-  update_install >/dev/null
-) || { echo "strong same-release/kernel no-op failed" >&2; exit 1; }
+  VMID=""
+  do_update >/dev/null
+  [[ $(cat "$TMP/update-drift.calls") == $'packages\nmodule' ]]
+) || { echo "update drift-repair (same release/kernel still reinstalls) failed" >&2; exit 1; }
 
-# Missing or ambiguous state fails before downloads or system changes.
-for bad_state in missing ambiguous; do
-  if (
-    WORKDIR="$TMP/update-bad-$bad_state"; STATE="$WORKDIR/.realpc-state"; mkdir -p "$WORKDIR"
-    need_root(){ :; }
-    fetch_assets(){ printf 'download\n' >> "$TMP/update-bad-$bad_state.calls"; }
-    install_userspace(){ printf 'packages\n' >> "$TMP/update-bad-$bad_state.calls"; }
-    [[ "$bad_state" == ambiguous ]] && st_set INSTALL_MODE unexpected
-    update_install >/dev/null 2>&1
-  ); then
-    echo "$bad_state state was accepted by update" >&2; exit 1
-  fi
-  [[ ! -e "$TMP/update-bad-$bad_state.calls" ]] || {
-    echo "$bad_state state caused changes before validation" >&2; exit 1;
-  }
-done
+# With --vmid, update also skins the VM (configvm) and marks it to be (re)started.
+(
+  WORKDIR="$TMP/update-vmid"; STATE="$WORKDIR/.realpc-state"; mkdir -p "$WORKDIR"
+  need_root(){ :; }; strong_preflight(){ :; }; verify_prebuilt_assets(){ :; }
+  fetch_assets(){ RESOLVED_TAG=build-2; RESOLVED_COMMIT="$commit"; }
+  install_userspace(){ :; }; install_selected_module(){ :; }; qm(){ :; }
+  configvm(){ printf 'configvm\n' >> "$TMP/update-vmid.calls"; }
+  st_set INSTALL_MODE strong; st_set RELEASE_TAG build-1
+  VMID=100; VM_TO_START=""
+  do_update >/dev/null
+  [[ $(cat "$TMP/update-vmid.calls") == configvm ]]
+  [[ "$VM_TO_START" == 100 ]]
+) || { echo "update --vmid skin/start wiring failed" >&2; exit 1; }
+
+# A missing installation state fails before any downloads or system changes.
+if (
+  WORKDIR="$TMP/update-missing"; STATE="$WORKDIR/.realpc-state"; mkdir -p "$WORKDIR"
+  need_root(){ :; }
+  fetch_assets(){ printf 'download\n' >> "$TMP/update-missing.calls"; }
+  install_userspace(){ printf 'packages\n' >> "$TMP/update-missing.calls"; }
+  do_update >/dev/null 2>&1
+); then
+  echo "missing state was accepted by update" >&2; exit 1
+fi
+[[ ! -e "$TMP/update-missing.calls" ]] || {
+  echo "missing state caused changes before validation" >&2; exit 1;
+}
 
 # A download failure has no transaction to roll back and preserves the old state.
 if (
   WORKDIR="$TMP/update-download-fail"; STATE="$WORKDIR/.realpc-state"; mkdir -p "$WORKDIR"
-  need_root(){ :; }
+  need_root(){ :; }; strong_preflight(){ :; }
   fetch_assets(){ die "simulated download failure"; }
   install_userspace(){ printf 'packages\n' >> "$TMP/update-download-fail.calls"; }
-  st_set INSTALL_MODE normal; st_set RELEASE_TAG build-1
-  update_install >/dev/null 2>&1
+  st_set INSTALL_MODE strong; st_set RELEASE_TAG build-1
+  do_update >/dev/null 2>&1
 ); then
   echo "download failure was accepted" >&2; exit 1
 fi
 [[ ! -e "$TMP/update-download-fail.calls" ]] || { echo "download failure installed packages" >&2; exit 1; }
 
-# Package and strong build failures invoke automatic rollback and do not commit
-# the new release state. The explicit rollback stub records its numeric argument.
+# Package and module failures invoke automatic rollback and do not commit the new release
+# state. The explicit rollback stub records its numeric argument.
 for failure in packages module; do
   if (
     WORKDIR="$TMP/update-fail-$failure"; STATE="$WORKDIR/.realpc-state"; mkdir -p "$WORKDIR"
@@ -627,13 +595,8 @@ for failure in packages module; do
     }
     install_selected_module(){ TRANSACTION_MODULE=1; die "simulated build failure"; }
     rollback(){ printf '%s\n' "$1" >> "$TMP/update-fail-$failure.rollback"; }
-    if [[ "$failure" == packages ]]; then
-      st_set INSTALL_MODE normal
-    else
-      st_set INSTALL_MODE strong; st_set KERNEL_RELEASE old-kernel
-    fi
-    st_set RELEASE_TAG build-1
-    update_install >/dev/null 2>&1
+    st_set INSTALL_MODE strong; st_set KERNEL_RELEASE old-kernel; st_set RELEASE_TAG build-1
+    do_update >/dev/null 2>&1
   ); then
     echo "$failure failure was accepted" >&2; exit 1
   fi

@@ -32,7 +32,7 @@
 set -uo pipefail
 
 ############################### CONFIG ########################################
-RP_VERSION="1.0.0"                 # shown at startup; bump on every change
+RP_VERSION="1.1.0"                 # shown at startup; bump on every change
 RP_SET_GOVERNOR=1                  # 1: set host scaling_governor=performance
 RP_PIN_HELPERS=1                   # 1: move emulator+iothread threads off vCPUs
 RP_LOG="/var/log/realpc-pin.log"   # append a line per run (host side)
@@ -129,8 +129,21 @@ plan() {
 }
 
 # --- apply (host side; needs a running VM) ------------------------------------
-vcpu_tids() {   # vCPU thread ids, in vCPU order, from the HMP monitor
-    qm monitor "$1" <<<'info cpus' 2>/dev/null | sed -n 's/.*thread_id=\([0-9]\+\).*/\1/p'
+vcpu_tids() {   # vCPU thread ids in vCPU (cpu-index) order, read straight from /proc.
+    # QEMU names each vCPU thread "CPU <n>/KVM"; reading /proc avoids `qm monitor` (deprecated
+    # HMP `info cpus`), whose `qm>` prompt otherwise leaks into the qm-start hook output.
+    local pid="$1" tid comm idx
+    [ -d "/proc/$pid/task" ] || return 0
+    for tid in /proc/"$pid"/task/*; do
+        tid=${tid##*/}
+        comm=$(cat "/proc/$pid/task/$tid/comm" 2>/dev/null) || continue
+        case "$comm" in
+            "CPU "*"/KVM")
+                idx=${comm#CPU }; idx=${idx%/KVM}
+                printf '%s %s\n' "$idx" "$tid"
+                ;;
+        esac
+    done | sort -n -k1,1 | awk '{print $2}'
 }
 
 apply() {
@@ -138,7 +151,7 @@ apply() {
     command -v qm >/dev/null 2>&1 || { log "qm not found; not on a Proxmox host?"; return 0; }
     ppath="/run/qemu-server/$vmid.pid"
     [ -r "$ppath" ] && pid=$(cat "$ppath") || { log "vm $vmid: no pid file yet; skipping"; return 0; }
-    mapfile -t tids < <(vcpu_tids "$vmid")
+    mapfile -t tids < <(vcpu_tids "$pid")
     [ "${#tids[@]}" -ge 1 ] || { log "vm $vmid: could not read vCPU thread ids; skipping"; return 0; }
 
     mapfile -t plan_lines < <(plan "${#tids[@]}")

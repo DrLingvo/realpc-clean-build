@@ -8,28 +8,49 @@ class PrebuiltKvmRecipeTests(unittest.TestCase):
     def read(self, name):
         return (ROOT / name).read_text(encoding="utf-8")
 
-    def test_installer_offers_two_explicit_strong_paths(self):
+    def test_installer_is_prebuilt_only_no_on_host_build(self):
+        # The installer must never build kvm.ko on the user's host: no build mode, no
+        # free-space guard, no deb-src/--ksrc. The module is always a CI-built prebuilt.
         setup = self.read("deploy/realpc-setup.sh")
-        self.assertIn('CFG_KVM_BUILD=0', setup)
-        self.assertIn('--kvm-prebuilt) KVM_BUILD=0', setup)
-        self.assertIn('--kvm-build) KVM_BUILD=1', setup)
-        self.assertIn('KSRC="${2:?missing value for --ksrc}"; KVM_BUILD=1; KVM_BUILD_FORCED=1; shift 2', setup)
-        self.assertIn('if [[ "$KVM_BUILD" == 1 ]]; then build_install_module; else prebuilt_install_module; fi', setup)
-        self.assertIn('if [[ "$KVM_BUILD" == 1 ]]; then\n    local free;', setup)
+        for gone in ('KVM_BUILD', 'kvm_autoselect_build', '--kvm-build', '--kvm-prebuilt',
+                     '--ksrc', 'CFG_MIN_FREE_MB', 'build_install_module'):
+            self.assertNotIn(gone, setup, f"{gone!r} should be gone (prebuilt-only)")
+        self.assertIn('install_selected_module(){ prebuilt_install_module; }', setup)
+        # A missing prebuilt for the running kernel is a hard error pointing at the CI matrix.
+        self.assertIn('no_prebuilt_for_kernel(){', setup)
+        self.assertEqual(setup.count('no_prebuilt_for_kernel "$rel"'), 3)
+        self.assertIn('add $rel to the build matrix', setup)
 
-    def test_installer_autoselects_build_when_no_prebuilt_for_running_kernel(self):
-        # Default (no --kvm-* flag) must build on-host when the release ships no prebuilt for
-        # the running kernel -- the kernel-6.5 (GVT-g) path -- but a forced --kvm-prebuilt fails.
+    def test_modes_are_install_update_configvm_check_rollback(self):
         setup = self.read("deploy/realpc-setup.sh")
-        # Both asset-resolution branches (download and local) hand off to the autoselect helper.
-        self.assertEqual(setup.count('kvm_autoselect_build "$rel"'), 2)
-        self.assertIn('kvm_autoselect_build(){', setup)
-        # A pinned --kvm-prebuilt (forced) refuses rather than silently building.
-        self.assertIn('if [[ "$KVM_BUILD_FORCED" == 1 ]]; then', setup)
-        self.assertIn('--kvm-prebuilt) KVM_BUILD=0; KVM_BUILD_FORCED=1', setup)
-        # The fallback flips to an on-host build and re-checks build free space.
-        self.assertIn('KVM_BUILD=1\n', setup)
-        self.assertIn('On-host kvm.ko build needs at least', setup)
+        # normal/strong/all are gone as user-facing modes; install/update replace them.
+        self.assertIn('install) do_install ;;', setup)
+        self.assertIn('update) do_update ;;', setup)
+        self.assertIn('Mode must be check, install, update, configvm or rollback', setup)
+        for gone in ('install_normal', 'install_strong(', 'normal) install_normal',
+                     'strong) install_strong', 'Mode all needs'):
+            self.assertNotIn(gone, setup)
+        # Internal recorded mode stays "strong" for state/rollback back-compat.
+        self.assertIn('record_install_state strong', setup)
+
+    def test_install_update_integrate_vmid_skin_and_reboot(self):
+        setup = self.read("deploy/realpc-setup.sh")
+        # --vmid makes install/update stop, skin (cloak+pin) and (re)start the VM in one run.
+        self.assertIn('skin_vm(){', setup)
+        self.assertIn('CLOAK=1; PIN=1; SKIP_DISK_SIZE=1', setup)
+        self.assertIn('qm stop "$VMID"', setup)
+        # --reboot auto|manual; manual never starts the VM on a stock (staged) module.
+        self.assertIn('--reboot) REBOOT_MODE=', setup)
+        self.assertIn('"$REBOOT_MODE" == auto || "$REBOOT_MODE" == manual', setup)
+        self.assertIn('REBOOT REQUIRED', setup)
+        self.assertIn('if [[ "$REBOOT_MODE" == auto ]]; then', setup)
+
+    def test_backup_journal_is_pruned_after_success(self):
+        setup = self.read("deploy/realpc-setup.sh")
+        self.assertIn('prune_backups(){', setup)
+        self.assertEqual(setup.count('\n  prune_backups\n'), 2)  # do_install + do_update
+        self.assertIn('previous-downloads', setup)
+        self.assertIn('CFG_BACKUP_KEEP', setup)
 
     def test_prebuilt_abi_is_fail_closed(self):
         setup = self.read("deploy/realpc-setup.sh")
@@ -38,8 +59,6 @@ class PrebuiltKvmRecipeTests(unittest.TestCase):
             'REALPC_MODULE_SYMVERS_SHA256',
             'REALPC_MODULE_SHA256',
             'REALPC_VERMAGIC',
-            'use --kvm-build',
-            'rerun with --kvm-build',
         ):
             self.assertIn(marker, setup)
         self.assertIn('verify_prebuilt_module "$WORKDIR/$kvm_asset" "$WORKDIR/$kvm_info"', setup)

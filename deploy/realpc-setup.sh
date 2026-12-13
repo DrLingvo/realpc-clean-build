@@ -2,21 +2,26 @@
 ###############################################################################
 # realpc-setup.sh - install and update the open realpc build on Proxmox VE 9.
 # Repository: DrLingvo/realpc-clean-build
-# Script-Version: 1.8.0  (bump on every change to this script)
+# Script-Version: 2.0.0  (bump on every change to this script)
 #
-# Modes: check | normal | strong | update | configvm | rollback
-#   normal   Install QEMU with host-sensors, OVMF and ACPI files.
-#   strong   Install userspace and the open kvm.ko. By default it auto-selects by the
-#            RUNNING kernel: a verified prebuilt module if the release ships one for it,
-#            otherwise an on-host build for the exact running kernel (needs deb-src).
-#            Force with --kvm-prebuilt or --kvm-build.
-#   update   Download a release and update the mode recorded by a previous
-#            successful normal/strong installation. VM configs are untouched.
-#   configvm Install ACPI files and replace the VM args line.
+# Modes: check | install | update | configvm | rollback
+#   install  First-time full setup: userspace (QEMU host-sensors, OVMF, ACPI) plus the
+#            verified prebuilt kvm.ko for the RUNNING kernel. With --vmid N it also stops
+#            VM N, skins it (cloak + pinning) and starts it (or asks to reboot, see below).
+#   update   Re-run after install: refresh to a release AND repair drift -- reinstall the
+#            correct prebuilt kvm.ko for the running kernel. With --vmid N it re-skins and
+#            restarts that VM too.
+#   configvm Install ACPI files and replace one VM's args line (cloak/pinning). Standalone;
+#            install/update already do this when given --vmid.
 #   rollback Restore packages, module and VM configs from the state journal.
 #
-# Strong is the recommended mode. It is experimental and host-wide. Stop all
-# VMs, disable Secure Boot and keep a way to boot a previous kernel.
+# The kvm.ko is a verified prebuilt built in CI for each supported kernel; nothing is built
+# on this host. If no module ships for the running kernel, install/update stop with guidance.
+# When a new kvm.ko is staged it activates only after a reboot:
+#   --reboot manual  (default) print a loud notice and do NOT start the VM on a stock module;
+#   --reboot auto    reboot the host automatically (for CI/CD / unattended runs).
+# It is experimental and host-wide. Stop all VMs, disable Secure Boot, keep a way to boot a
+# previous kernel.
 #
 # Release files are downloaded (--download 1) or read from --dir
 # (--download 0). Every required file must match that release's SHA256SUMS.
@@ -25,18 +30,17 @@
 
 ############################### CONFIG ########################################
 CFG_REPO="DrLingvo/realpc-clean-build"
-CFG_MODE="check"                          # check|normal|strong|update|configvm|rollback
+CFG_MODE="check"                          # check|install|update|configvm|rollback
 CFG_RELEASE="latest"                      # latest or an exact release tag
 CFG_WORKDIR="/root/realpc"                # Downloads, state and rollback backups
 CFG_DOWNLOAD=1                            # 1: GitHub; 0: existing files in WORKDIR
 CFG_LOG="none"                            # none|normal|debug (file logging only)
 CFG_LOGFILE=""                            # Empty: <script directory>/<script name>.log
-CFG_VMID=""                               # VM ID for configvm
+CFG_VMID=""                               # VM ID install/update/configvm operate on
 CFG_YES=0                                 # 1: do not ask for confirmation
 CFG_SKIP_DISK_SIZE=0                       # configvm: 1 = skip exact disk-size (TESTING)
-CFG_KSRC=""                               # strong build: matching kernel source tree
-CFG_KVM_BUILD=0                           # strong: 0: prebuilt; 1: build on this host
-CFG_MIN_FREE_MB=8192                      # strong build: minimum free space in WORKDIR
+CFG_REBOOT="manual"                       # when a new kvm.ko is staged: manual (notice only) | auto (reboot host)
+CFG_BACKUP_KEEP=2                         # rollback journal: snapshots to keep per category (older pruned)
 CFG_ALLOW_FOREIGN_PKG=1                   # 1: replace a foreign custom pve-qemu/ovmf that
                                           #    cannot be preserved (rollback restores stock);
                                           #    0: refuse unless the exact package can be backed up
@@ -84,15 +88,15 @@ CFG_SOURCE_ASSET="SOURCE-COMMIT"
 
 set -uo pipefail
 
-SCRIPT_VERSION="1.19.0"  # shown at startup; bump on every change to this script
+SCRIPT_VERSION="2.0.0"  # shown at startup; bump on every change to this script
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SELF_NAME%.*}"
 
 REPO="$CFG_REPO"; MODE="$CFG_MODE"; RELEASE="$CFG_RELEASE"; WORKDIR="$CFG_WORKDIR"
 DOWNLOAD="$CFG_DOWNLOAD"; LOG="$CFG_LOG"; LOGFILE="$CFG_LOGFILE"; VMID="$CFG_VMID"
-YES="$CFG_YES"; CPU_MODEL=""; HOST_SOCKET=""; KSRC="$CFG_KSRC"; KVM_BUILD="$CFG_KVM_BUILD"
-KVM_BUILD_FORCED=0   # 1 once the user pins the kvm.ko source with --kvm-prebuilt/--kvm-build/--ksrc
+YES="$CFG_YES"; CPU_MODEL=""; HOST_SOCKET=""; REBOOT_MODE="$CFG_REBOOT"; BACKUP_KEEP="$CFG_BACKUP_KEEP"
+VM_TO_START=""   # set by install/update when --vmid is given; started at the end unless a reboot is pending
 SKIP_DISK_SIZE="$CFG_SKIP_DISK_SIZE"; ALLOW_FOREIGN_PKG="$CFG_ALLOW_FOREIGN_PKG"
 HOST_SENSORS="$CFG_HOST_SENSORS"; PMU_ON="$CFG_PMU"; CLOAK="$CFG_CLOAK"; DSE="$CFG_DSE"; CPU_PM="$CFG_CPU_PM"; SKIN="$CFG_SKIN"
 AST_VGA="$CFG_AST_VGA"; AST_VGA_TRACE="$CFG_AST_VGA_TRACE"; VMVGA="$CFG_VMVGA"; STD_GRAPHICS="$CFG_STD_GRAPHICS"
@@ -104,14 +108,17 @@ usage(){
 Usage: bash realpc-setup.sh [options]
 
 Options:
-  --mode M          check|normal|strong|update|configvm|all|rollback
-                    all = strong install + re-skin the VM in one run (needs --vmid)
+  --mode M          check|install|update|configvm|rollback
+                    install = first-time full setup; update = re-run/upgrade + repair drift.
+                    With --vmid, install/update also skin + (re)start that VM in one run.
   --release R       latest or an exact release tag (default: latest)
   --dir D           Work directory (default: /root/realpc)
   --download 0|1    Download release assets or use existing files
   --log LEVEL       none|normal|debug
   --logfile PATH    Log file path
-  --vmid N          VM ID for configvm
+  --vmid N          VM ID install/update/configvm operate on
+  --reboot M        auto|manual (default manual): when a new kvm.ko is staged, auto reboots
+                    the host (CI/CD); manual prints a notice and leaves the reboot to you
   --socket NAME     Physical host socket override for configvm (for OEM DMI strings)
   --cpu-model NAME  Override the CPU model written by configvm
   --cloak           configvm: mark this VM for the patched kvm.ko (per-VM anti-detect; needs
@@ -135,28 +142,23 @@ Options:
                     emulator off the vCPU cores, governor=performance; cores stay shareable).
   --skip-disk-size  configvm: skip exact real-SSD disk sizing (TESTING; capacity stays a
                     round VM-tell). Lets configvm finish on block storage (LVM-thin).
-  --kvm-prebuilt    Force the release prebuilt kvm.ko for the running kernel (fail if absent).
-                    Default (no flag) auto-selects: prebuilt if shipped for the running
-                    kernel, else an on-host build for it.
-  --kvm-build       Force building kvm.ko on this host for the running kernel (needs deb-src)
-  --ksrc PATH       Kernel source tree matching the running kernel; implies --kvm-build
   --yes, -y         Skip confirmation prompts
   -h, --help        Show this help
 
+The kvm.ko is a verified prebuilt built in CI for each supported kernel. Nothing is built on
+this host; if no module ships for the running kernel, install/update stop with guidance to
+add that kernel to the CI build matrix.
+
 Recommended first installation (one command):
-  bash realpc-setup.sh --mode all --vmid 100 --skip-disk-size --yes
+  bash realpc-setup.sh --mode install --vmid 100 --skip-disk-size --yes
 
-Or in two explicit steps:
-  bash realpc-setup.sh --mode strong --yes
-  bash realpc-setup.sh --mode configvm --vmid 100 --yes
+Later (upgrade a release, or after a kernel change -- reinstalls the right kvm.ko and re-skins):
+  bash realpc-setup.sh --mode update --vmid 100 --skip-disk-size --yes
 
-Later updates (the recorded normal/strong mode is preserved):
-  bash realpc-setup.sh --mode update --yes
+Unattended / CI-CD (reboot the host automatically when a new kvm.ko is staged):
+  bash realpc-setup.sh --mode update --vmid 100 --skip-disk-size --reboot auto --yes
 
-Update never runs configvm and never rewrites a VM args line. A strong update
-installs kvm.ko when the release or running kernel changes. It uses a prebuilt
-module unless --kvm-build is explicit. An existing state file with
-INSTALL_MODE=normal or INSTALL_MODE=strong is required.
+configvm stays available standalone for a one-off re-skin without touching packages/module.
 EOF
 }
 
@@ -178,9 +180,7 @@ while [[ $# -gt 0 ]]; do
     --vmvga) VMVGA=1; shift ;;
     --std-graphics) STD_GRAPHICS=1; shift ;;
     --skin) SKIN="${2:?missing value for --skin}"; shift 2 ;;
-    --kvm-prebuilt) KVM_BUILD=0; KVM_BUILD_FORCED=1; shift ;;
-    --kvm-build) KVM_BUILD=1; KVM_BUILD_FORCED=1; shift ;;
-    --ksrc) KSRC="${2:?missing value for --ksrc}"; KVM_BUILD=1; KVM_BUILD_FORCED=1; shift 2 ;;
+    --reboot) REBOOT_MODE="${2:?missing value for --reboot}"; shift 2 ;;
     --yes|-y) YES=1; shift ;;
     --skip-disk-size) SKIP_DISK_SIZE=1; shift ;;
     --cpu-pm) CPU_PM=1; shift ;;
@@ -195,6 +195,8 @@ done
 WORKDIR="$(readlink -m "$WORKDIR")"
 [[ "$VMID" =~ ^[0-9]*$ ]] || { echo "--vmid must be a number" >&2; exit 2; }
 [[ "$DOWNLOAD" == 0 || "$DOWNLOAD" == 1 ]] || { echo "--download must be 0 or 1" >&2; exit 2; }
+[[ "$REBOOT_MODE" == auto || "$REBOOT_MODE" == manual ]] || { echo "--reboot must be auto or manual" >&2; exit 2; }
+[[ "$BACKUP_KEEP" =~ ^[0-9]+$ ]] || { echo "CFG_BACKUP_KEEP must be a number" >&2; exit 2; }
 [[ "$LOG" == none || "$LOG" == normal || "$LOG" == debug ]] || { echo "--log must be none, normal or debug" >&2; exit 2; }
 [[ -z "$LOGFILE" ]] && LOGFILE="$SELF_DIR/$SELF_NAME.log"
 TRANSACTION=0
@@ -502,23 +504,11 @@ preserve_existing_packages(){
 prebuilt_kvm_asset(){ printf 'kvm-%s.ko' "$1"; }
 prebuilt_kvm_info_asset(){ printf 'kvm-%s.modinfo' "$1"; }
 
-# Called when strong mode wants a prebuilt kvm.ko but the release ships none for the running
-# kernel (e.g. the host was switched to 6.5 for GVT-g while the release prebuilt is 7.0.14).
-# Unless the user pinned the source explicitly, fall back to building on this host for the
-# running kernel. build-kvm.sh obtains the matching source via `apt-get source` (deb-src).
-kvm_autoselect_build(){
-  local rel=$1 free
-  if [[ "$KVM_BUILD_FORCED" == 1 ]]; then
-    die "No prebuilt kvm.ko for the running kernel $rel in this release. Re-run with --kvm-build to build it on this host (requires Proxmox deb-src enabled), or boot the kernel the release was built for."
-  fi
-  warn "No prebuilt kvm.ko for the running kernel $rel in this release; building on this host for $rel."
-  warn "On-host build needs Proxmox kernel deb-src enabled (apt-get source proxmox-kernel-$rel)."
-  KVM_BUILD=1
-  # strong_preflight skipped the build free-space guard when it ran in prebuilt mode; enforce it now.
-  free="$(df -Pk "$WORKDIR" | awk 'NR==2 {print $4}')"
-  [[ "$free" =~ ^[0-9]+$ ]] || die "Cannot determine free space in $WORKDIR for the on-host build"
-  (( free >= CFG_MIN_FREE_MB * 1024 )) \
-    || die "On-host kvm.ko build needs at least ${CFG_MIN_FREE_MB} MiB free in $WORKDIR (have $((free/1024)) MiB)"
+# The release ships a verified prebuilt kvm.ko per supported kernel. When none matches the
+# running kernel there is nothing to install -- nothing is built on this host.
+no_prebuilt_for_kernel(){
+  local rel=$1
+  die "This release has no prebuilt kvm.ko for the running kernel $rel. Supported kernels are built in CI; add $rel to the build matrix (.github/workflows/build.yml) and cut a new release, or boot a kernel this release already ships a module for."
 }
 
 fetch_assets(){
@@ -574,20 +564,18 @@ PY
       u="$(pick "$urls" "/$CFG_KERNEL_ASSET\$")"
       [[ -n "$u" ]] || die "Release is missing $CFG_KERNEL_ASSET"
       dl "$u" "$WORKDIR/$CFG_KERNEL_ASSET"
-      if [[ "$KVM_BUILD" == 0 ]]; then
-        local rel kvm_asset kvm_info info_url
-        rel="$(uname -r)"; kvm_asset="$(prebuilt_kvm_asset "$rel")"
-        kvm_info="$(prebuilt_kvm_info_asset "$rel")"
-        rm -f "$WORKDIR/$kvm_asset" "$WORKDIR/$kvm_info"
-        u="$(pick "$urls" "/${kvm_asset//./\\.}\$")"
-        info_url="$(pick "$urls" "/${kvm_info//./\\.}\$")"
-        if [[ -n "$u" && -n "$info_url" ]]; then
-          dl "$u" "$WORKDIR/$kvm_asset"; dl "$info_url" "$WORKDIR/$kvm_info"
-        elif [[ -n "$u" || -n "$info_url" ]]; then
-          die "Release has an incomplete prebuilt KVM asset pair for $rel"
-        else
-          kvm_autoselect_build "$rel"
-        fi
+      local rel kvm_asset kvm_info info_url
+      rel="$(uname -r)"; kvm_asset="$(prebuilt_kvm_asset "$rel")"
+      kvm_info="$(prebuilt_kvm_info_asset "$rel")"
+      rm -f "$WORKDIR/$kvm_asset" "$WORKDIR/$kvm_info"
+      u="$(pick "$urls" "/${kvm_asset//./\\.}\$")"
+      info_url="$(pick "$urls" "/${kvm_info//./\\.}\$")"
+      if [[ -n "$u" && -n "$info_url" ]]; then
+        dl "$u" "$WORKDIR/$kvm_asset"; dl "$info_url" "$WORKDIR/$kvm_info"
+      elif [[ -n "$u" || -n "$info_url" ]]; then
+        die "Release has an incomplete prebuilt KVM asset pair for $rel"
+      else
+        no_prebuilt_for_kernel "$rel"
       fi
     fi
   else
@@ -600,7 +588,7 @@ PY
   required=("$(basename "$q")" "$(basename "$o")" "$CFG_SOURCE_ASSET" "$CFG_VM_TOOLS_ASSET" "${CFG_AML[@]}")
   [[ "$asset_mode" == strong ]] && required+=("$CFG_KERNEL_ASSET")
   verify_assets "$WORKDIR" "${required[@]}" || die "Asset verification failed; no installation performed"
-  if [[ "$asset_mode" == strong && "$KVM_BUILD" == 0 ]]; then
+  if [[ "$asset_mode" == strong ]]; then
     local rel kvm_asset kvm_info
     rel="$(uname -r)"; kvm_asset="$(prebuilt_kvm_asset "$rel")"
     kvm_info="$(prebuilt_kvm_info_asset "$rel")"
@@ -608,7 +596,7 @@ PY
       verify_assets "$WORKDIR" "$kvm_asset" "$kvm_info" \
         || die "Prebuilt KVM assets failed SHA-256 verification"
     else
-      kvm_autoselect_build "$rel"
+      no_prebuilt_for_kernel "$rel"
     fi
   fi
   RESOLVED_COMMIT="$(tr -d '[:space:]' < "$WORKDIR/$CFG_SOURCE_ASSET")"
@@ -796,12 +784,33 @@ strong_preflight(){
   run="$(awk '$3=="running"{print $1}' <<<"$qm_list" | tr '\n' ' ')"
   [[ -n "$run" ]] && die "Stop VMs ($run) and retry; kvm.ko is shared by the whole host"
   mkdir -p "$WORKDIR" || die "Cannot create $WORKDIR"
-  if [[ "$KVM_BUILD" == 1 ]]; then
-    local free; free="$(df -Pk "$WORKDIR" | awk 'NR==2 {print $4}')"
-    [[ "$free" =~ ^[0-9]+$ ]] || die "Cannot determine free space in $WORKDIR"
-    (( free >= CFG_MIN_FREE_MB * 1024 )) \
-      || die "Strong build needs at least ${CFG_MIN_FREE_MB} MiB free in $WORKDIR"
-  fi
+}
+
+# Housekeeping after a successful install/update. The rollback journal otherwise grows without
+# bound (each run adds a package/module/download backup). Keep the newest BACKUP_KEEP entries per
+# category, drop previous-downloads and verify scratch entirely, and NEVER remove a path the
+# current state journal still points at (the live rollback target).
+prune_backups(){
+  local base="$WORKDIR/.backup" protected parent entry p n keep="$BACKUP_KEEP"
+  [[ -d "$base" ]] || return 0
+  protected="$(sed -n 's/^MODULE_BACKUP=//p;s/^OLD_pve-qemu-kvm_DEB=//p;s/^OLD_pve-edk2-firmware-ovmf_DEB=//p' "$STATE" 2>/dev/null)"
+  rm -rf -- "$base/previous-downloads" "$base/verify" 2>/dev/null || true
+  for parent in "$base/modules" "$base/packages" "$base/installed"; do
+    [[ -d "$parent" ]] || continue
+    n=0
+    while IFS= read -r entry; do
+      [[ -z "$entry" ]] && continue
+      [[ "$entry" == *"/$RESOLVED_COMMIT" ]] && continue   # current installed/<commit>
+      local hit=0
+      while IFS= read -r p; do
+        [[ -z "$p" ]] && continue
+        [[ "$p" == "$entry" || "$p" == "$entry"/* ]] && { hit=1; break; }
+      done <<<"$protected"
+      [[ "$hit" == 1 ]] && continue                        # live rollback target
+      n=$((n+1))
+      (( n > keep )) && rm -rf -- "$entry" 2>/dev/null || true
+    done < <(ls -1dt "$parent"/* 2>/dev/null)
+  done
 }
 
 backup_current_module(){
@@ -857,7 +866,7 @@ verify_prebuilt_module(){
     [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || die "Prebuilt metadata lacks a valid $field"
     actual="$(sha256sum "$path" | awk '{print $1}')"
     [[ "$actual" == "$expected" ]] \
-      || die "Prebuilt KVM $field does not match the running kernel; use --kvm-build"
+      || die "Prebuilt KVM $field does not match the running kernel ($rel). This module was built for a different kernel ABI; boot a kernel this release ships a module for, or add $rel to the CI build matrix and cut a new release."
   done
   metadata_vm="$(module_metadata_value REALPC_VERMAGIC "$metadata")"
   [[ "$metadata_vm" == "$new_vm" ]] || die "Prebuilt KVM metadata vermagic mismatch"
@@ -874,7 +883,7 @@ verify_prebuilt_assets(){
   # Make the running kernel's build tree available before the ABI check below needs it.
   ensure_running_kernel_build_tree
   [[ -f "$WORKDIR/$kvm_asset" && -f "$WORKDIR/$kvm_info" ]] \
-    || die "Release $RESOLVED_TAG has no prebuilt KVM for $rel; rerun with --kvm-build"
+    || no_prebuilt_for_kernel "$rel"
   verify_assets "$WORKDIR" "$kvm_asset" "$kvm_info" \
     || die "Prebuilt KVM assets failed SHA-256 verification"
   verify_prebuilt_module "$WORKDIR/$kvm_asset" "$WORKDIR/$kvm_info"
@@ -901,23 +910,11 @@ install_module_file(){
   [[ -d /sys/module/kvm ]] || die "KVM is not loaded after installation; changes will be rolled back"
 }
 
-build_install_module(){
-  warn "Building the open kvm.ko from kernel sources on this host is EXPERIMENTAL."
-  warn "It replaces a host-wide kernel module. Keep a way to boot a previous kernel."
-  prepare_kernel_tools
-  info "Building the module; this can take several minutes and requires matching kernel sources..."
-  KSRC="${KSRC:-}" bash "$WORKDIR/kernel/build-kvm.sh" \
-    || die "kvm.ko build failed (see above; deb-src or --ksrc PATH may be required)"
-  local rel built; rel="$(uname -r)"; built="$WORKDIR/kernel/out/kvm.ko"
-  ok "Built: $built (vermagic $(modinfo -F vermagic "$built"))"
-  install_module_file "$rel" "$built"
-}
-
 ensure_running_kernel_build_tree(){
   # The prebuilt-module ABI check compares the running kernel's Module.symvers against the
   # hash the module was built with. On a host without the kernel headers installed, that file
   # is absent. Install the headers for the RUNNING kernel so the check can run; we do not skip
-  # the check. If the matching headers cannot be obtained, fail with --kvm-build guidance.
+  # the check. If the matching headers cannot be obtained, fail with clear guidance.
   local rel symvers
   rel="$(uname -r)"
   symvers="${REALPC_MODULE_SYMVERS:-/lib/modules/$rel/build/Module.symvers}"
@@ -926,7 +923,7 @@ ensure_running_kernel_build_tree(){
   apt-get update >/dev/null 2>&1 || true
   apt-get install -y "proxmox-headers-$rel" >/dev/null 2>&1 \
     || apt-get install -y "pve-headers-$rel" >/dev/null 2>&1 || true
-  [[ -s "$symvers" ]] || die "Kernel headers for the running kernel $rel are not installed and could not be fetched (tried: apt-get install proxmox-headers-$rel). Run that command manually to see why, or boot the kernel whose headers are installed, or rerun with --kvm-build."
+  [[ -s "$symvers" ]] || die "Kernel headers for the running kernel $rel are not installed and could not be fetched (tried: apt-get install proxmox-headers-$rel). Run that command manually to see why, or boot a kernel whose headers are installed. The headers are only needed to verify the prebuilt module's ABI against this kernel."
   ok "Installed kernel headers for $rel"
 }
 
@@ -944,9 +941,7 @@ prebuilt_install_module(){
   install_module_file "$rel" "$built"
 }
 
-install_selected_module(){
-  if [[ "$KVM_BUILD" == 1 ]]; then build_install_module; else prebuilt_install_module; fi
-}
+install_selected_module(){ prebuilt_install_module; }
 
 # CHECK
 # T4 cloak self-test (host side). A VM is actually cloaked only when BOTH hold: the on-disk kvm.ko
@@ -986,7 +981,7 @@ cloak_report(){
       elif [[ "$disk_ok" == 1 ]]; then
         err "Cloak: VM $VMID marked and patched kvm.ko is on disk, but the LOADED module is stock -- cloak OFF. Reboot the host (staged install), then recheck."
       else
-        err "Cloak: VM $VMID marked realpc-cloak=on but kvm.ko is stock -- cloak OFF. Install: --mode strong"
+        err "Cloak: VM $VMID marked realpc-cloak=on but kvm.ko is stock -- cloak OFF. Run: --mode update --vmid $VMID (or --mode install for a first setup), then reboot if prompted"
       fi
     else
       echo "Cloak:        VM $VMID is NOT marked for cloak (stock KVM for this guest)"
@@ -997,7 +992,7 @@ cloak_report(){
   elif [[ "$disk_ok" == 1 ]]; then
     echo "Cloak:        patched kvm.ko on disk but STOCK module loaded -- reboot to activate"
   else
-    echo "Cloak:        stock kvm.ko (no per-VM cloak until --mode strong)"
+    echo "Cloak:        stock kvm.ko (no per-VM cloak until you run --mode install/update)"
   fi
 }
 
@@ -1031,76 +1026,58 @@ do_check(){
 }
 
 # NORMAL: userspace fallback/recovery mode.
-install_normal(){ need_root; transaction_begin
-  echo "=== NORMAL (QEMU + host-sensors / OVMF / ACPI) ==="; fetch_assets normal
-  install_userspace || { local rc=$?; [[ "$rc" == 2 ]] && { transaction_end; return 0; }; exit "$rc"; }
-  record_install_state normal
-  ok "Normal installation complete. Strong is the recommended primary mode."
-  transaction_end
-}
+# There is a single install profile: userspace (QEMU host-sensors, OVMF, ACPI) plus the
+# verified prebuilt kvm.ko for the running kernel. The recorded INSTALL_MODE stays "strong"
+# for state/rollback compatibility with hosts installed by older versions.
 
-# STRONG: userspace plus an open kvm.ko for the exact running kernel.
-install_strong(){ need_root
-  if [[ "$KVM_BUILD" == 1 ]]; then
-    echo "=== STRONG (open kvm.ko built on this host) ==="
-  else
-    echo "=== STRONG (verified prebuilt kvm.ko) ==="
-  fi
+# INSTALL: first-time full setup. With --vmid it also stops, skins and (re)starts that VM.
+do_install(){ need_root
+  echo "=== INSTALL (userspace + verified prebuilt kvm.ko) ==="
+  confirm "Install the patched userspace and the host-wide kvm.ko${VMID:+, then re-skin VM $VMID}?" \
+    || die "Aborted; nothing was changed."
+  [[ -n "$VMID" ]] && { info "Target VM: $VMID"; info "Stopping VM $VMID..."; qm stop "$VMID" >/dev/null 2>&1 || true; }
   strong_preflight; transaction_begin
   fetch_assets strong
-  [[ "$KVM_BUILD" == 1 ]] || verify_prebuilt_assets
+  verify_prebuilt_assets
   install_userspace || { local rc=$?; [[ "$rc" == 2 ]] && { transaction_end; return 0; }; exit "$rc"; }
-  if ! confirm "Install the open kvm.ko?"; then
-    record_install_state normal
-    ok "Module skipped. The installation is recorded as normal for future updates."
-    transaction_end; return 0
-  fi
   install_selected_module
   record_install_state strong
-  ok "STRONG installation complete. Next: --mode configvm --vmid N"
   transaction_end
+  ok "Host install complete: release=$RESOLVED_TAG kernel=$(uname -r)."
+  prune_backups
+  [[ -n "$VMID" ]] && { skin_vm; VM_TO_START="$VMID"; }
 }
 
-# UPDATE: preserve the recorded mode and never change VM configurations.
-update_install(){ need_root
-  echo "=== UPDATE (preserve normal/strong mode and VM configs) ==="
-  [[ -f "$STATE" ]] || die "No installation state at $STATE. Run normal or strong once before update."
-  local mode old_tag old_kernel current_kernel kernel_only=0
-  mode="$(st_get INSTALL_MODE)"
-  case "$mode" in
-    normal|strong) ;;
-    *) die "INSTALL_MODE is missing or ambiguous in $STATE. Run normal or strong explicitly; update will not guess." ;;
-  esac
+# UPDATE: re-run after install. Refresh the release AND repair drift -- always reinstall the
+# correct prebuilt kvm.ko for the running kernel (so a kernel switch that left stock kvm loaded
+# is fixed). With --vmid it also re-skins and restarts that VM.
+do_update(){ need_root
+  echo "=== UPDATE (refresh release + reinstall the correct kvm.ko for the running kernel) ==="
+  [[ -f "$STATE" ]] || die "No installation state at $STATE. Run --mode install once before update."
+  local old_tag old_kernel current_kernel
   old_tag="$(st_get RELEASE_TAG)"; old_kernel="$(st_get KERNEL_RELEASE)"; current_kernel="$(uname -r)"
-  info "Recorded mode: $mode; release: ${old_tag:-unknown}; kernel: ${old_kernel:-unknown}"
-  fetch_assets "$mode"
-  if [[ "$old_tag" == "$RESOLVED_TAG" ]]; then
-    if [[ "$mode" == normal ]]; then
-      ok "Normal mode is already at $RESOLVED_TAG; no changes needed."
-      return 0
-    fi
-    if [[ "$old_kernel" == "$current_kernel" ]]; then
-      ok "Strong mode is already at $RESOLVED_TAG on kernel $current_kernel; no changes needed."
-      return 0
-    fi
-    kernel_only=1
-    info "Release is unchanged, but the running kernel changed; installing the strong module only."
-  fi
-
-  if [[ "$mode" == strong ]]; then
-    [[ "$KVM_BUILD" == 1 ]] || verify_prebuilt_assets
-    strong_preflight
-    confirm "Update strong mode and install kvm.ko for $current_kernel?" \
-      || { info "Update canceled; no system changes made."; return 0; }
-  fi
+  info "Recorded release: ${old_tag:-unknown}; recorded kernel: ${old_kernel:-unknown}; running kernel: $current_kernel"
+  [[ -n "$VMID" ]] && { info "Target VM: $VMID"; info "Stopping VM $VMID..."; qm stop "$VMID" >/dev/null 2>&1 || true; }
+  strong_preflight
+  fetch_assets strong
+  verify_prebuilt_assets
+  confirm "Update to $RESOLVED_TAG and install kvm.ko for $current_kernel${VMID:+, then re-skin VM $VMID}?" \
+    || { info "Update canceled; no system changes made."; return 0; }
   transaction_begin
-  if [[ "$kernel_only" == 0 ]]; then
-    install_userspace || { local rc=$?; [[ "$rc" == 2 ]] && { transaction_end; return 0; }; exit "$rc"; }
-  fi
-  [[ "$mode" == strong ]] && install_selected_module
-  record_install_state "$mode"
+  install_userspace || { local rc=$?; [[ "$rc" == 2 ]] && { transaction_end; return 0; }; exit "$rc"; }
+  install_selected_module
+  record_install_state strong
   transaction_end
-  ok "Update complete: mode=$mode release=$RESOLVED_TAG kernel=${current_kernel}. VM configs were not changed."
+  ok "Update complete: release=$RESOLVED_TAG kernel=$current_kernel."
+  prune_backups
+  [[ -n "$VMID" ]] && { skin_vm; VM_TO_START="$VMID"; }
+}
+
+# Re-skin the target VM with the standard anti-detect config: cloak + pinning, block-storage safe.
+skin_vm(){
+  CLOAK=1; PIN=1; SKIP_DISK_SIZE=1
+  info "Re-skinning VM $VMID (cloak + pinning)..."
+  configvm
 }
 
 generate_host_profile(){
@@ -1247,7 +1224,7 @@ PY
     elif mod_is_ours; then
       err "DSE: VM $VMID marked but the LOADED module is stock -- DSE OFF. Reboot the host (staged install), then recheck."
     else
-      err "DSE: VM $VMID marked realpc-dse=on but kvm.ko is stock -- DSE OFF. Install: --mode strong"
+      err "DSE: VM $VMID marked realpc-dse=on but kvm.ko is stock -- DSE OFF. Run: --mode update --vmid $VMID, then reboot if prompted"
     fi
     warn "DSE requires HVCI/Memory Integrity OFF in the guest (else the zero is a no-op in VTL0)."
     info "After the guest boots, watch host dmesg for 'realpc-dse:' lines (ntoskrnl base, g_CiOptions -> 0)."
@@ -1308,31 +1285,46 @@ echo "=== realpc-setup.sh  version $SCRIPT_VERSION ==="
 do_check; echo
 case "$MODE" in
   check) : ;;
-  normal|strong|update|configvm|rollback)
+  install|update|configvm|rollback)
     need_root
     acquire_host_tools_lock
     case "$MODE" in
-      normal) install_normal ;;
-      strong) install_strong ;;
-      update) update_install ;;
+      install) do_install ;;
+      update) do_update ;;
       configvm) configvm ;;
       rollback) rollback ;;
     esac
     ;;
-  all)
-    # One-shot: strong host install, then re-skin the VM. Needs --vmid.
-    [[ -n "$VMID" ]] || die "Mode all needs --vmid N"
-    need_root
-    acquire_host_tools_lock
-    install_strong
-    info "Stopping VM $VMID before re-skinning..."
-    qm stop "$VMID" >/dev/null 2>&1 || true
-    configvm
-    ;;
-  *) die "Mode must be check, normal, strong, update, configvm, all or rollback" ;;
+  *) die "Mode must be check, install, update, configvm or rollback" ;;
 esac
 
+# Single place that resolves the staged-kvm.ko reboot and the VM (re)start. A VM is never
+# started on a stock module (cloak would be silently OFF), so if a reboot is pending we either
+# reboot now (--reboot auto) or print a loud notice and leave the start to after the reboot.
 if [[ "${STRONG_REBOOT_REQUIRED:-0}" == 1 ]]; then
+  if [[ "$REBOOT_MODE" == auto ]]; then
+    echo
+    warn "A new kvm.ko was staged and is not active yet. Rebooting now (--reboot auto)."
+    [[ -n "$VM_TO_START" ]] && warn "VM $VM_TO_START will come up on boot if its 'onboot' is set; otherwise start it after reboot."
+    ok "Rebooting the host to activate the patched kvm.ko..."
+    reboot
+  else
+    echo
+    warn "================== REBOOT REQUIRED =================="
+    warn "A new kvm.ko was STAGED but is NOT active yet (kvm is held by kvmgt/GVT-g or another module)."
+    [[ -n "$VM_TO_START" ]] && warn "VM $VM_TO_START was NOT started: on the current stock module the cloak would be OFF."
+    warn "Reboot the host now:   reboot"
+    warn "It activates at boot (GVT-g/kvmgt loads on top). After reboot, verify and start:"
+    warn "    $0 --mode check"
+    [[ -n "$VM_TO_START" ]] && warn "    qm start $VM_TO_START"
+    warn "===================================================="
+  fi
+elif [[ -n "$VM_TO_START" ]]; then
   echo
-  warn "REBOOT REQUIRED: reboot the host now to activate the patched kvm.ko (it coexists with kvmgt/GVT-g, which loads on top). After reboot verify with: $0 --mode check"
+  info "Starting VM $VM_TO_START (patched kvm.ko is active)..."
+  if qm start "$VM_TO_START"; then
+    ok "VM $VM_TO_START started; per-VM cloak is active."
+  else
+    warn "qm start $VM_TO_START failed; start it manually and check with: $0 --mode check"
+  fi
 fi
