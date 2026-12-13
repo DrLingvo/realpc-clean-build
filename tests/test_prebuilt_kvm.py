@@ -114,7 +114,10 @@ class PrebuiltKvmRecipeTests(unittest.TestCase):
         self.assertIn('arch/x86/kvm', vend)
         self.assertIn('virt/kvm', vend)
         self.assertIn('/tree', vend)
-        wf = self.read(".github/workflows/vendor-kernel.yml")
+        # Vendoring is the 'vendor' task of build.yml (so it is dispatchable from the default branch).
+        wf = self.read(".github/workflows/build.yml")
+        self.assertIn("task == 'vendor'", wf)
+        self.assertIn('ci/vendor-kernel.sh', wf)
         self.assertIn('7.0.14-6-pve', wf)
         self.assertIn('6.5.13-6-pve', wf)
         self.assertIn('lfs: true', wf)
