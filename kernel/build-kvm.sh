@@ -162,14 +162,22 @@ fi
 # tree is intentionally dirty after Proxmox/realpc patches. Exporting an empty
 # LOCALVERSION also suppresses the '+' that scripts/setlocalversion adds to git trees.
 export LOCALVERSION=
-scripts/config --set-str LOCALVERSION "" >/dev/null 2>&1 || true
-scripts/config --disable LOCALVERSION_AUTO >/dev/null 2>&1 || true
-make olddefconfig >/dev/null
-built_release=$(make -s kernelrelease)
-[ "$built_release" = "$KREL" ] || {
-  echo "source/config kernelrelease is '$built_release', running kernel is '$KREL'" >&2
-  echo "refusing to build against a different kernel source or LOCALVERSION" >&2; exit 1
-}
+if [ "${REALPC_PREPARED:-0}" = 1 ]; then
+  # Offline: the Proxmox headers tree is already fully configured (its .config and
+  # include/config are final). olddefconfig would re-parse the whole Kconfig hierarchy, which the
+  # headers package does not ship (e.g. Documentation/Kconfig), so skip it. The exact-kernel
+  # guarantee is the vendored config/Module.symvers plus the post-build vermagic==KREL check.
+  echo "offline: using the prepared headers-tree config as-is (no olddefconfig/kernelrelease)"
+else
+  scripts/config --set-str LOCALVERSION "" >/dev/null 2>&1 || true
+  scripts/config --disable LOCALVERSION_AUTO >/dev/null 2>&1 || true
+  make olddefconfig >/dev/null
+  built_release=$(make -s kernelrelease)
+  [ "$built_release" = "$KREL" ] || {
+    echo "source/config kernelrelease is '$built_release', running kernel is '$KREL'" >&2
+    echo "refusing to build against a different kernel source or LOCALVERSION" >&2; exit 1
+  }
+fi
 
 # vermagic alone is not an ABI check when CONFIG_MODVERSIONS is enabled. Reuse the exact
 # running kernel's symbol CRCs instead of silently building a module that cannot load.
