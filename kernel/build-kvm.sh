@@ -218,10 +218,10 @@ if [ "${REALPC_PREPARED:-0}" = 1 ]; then
   mkdir -p include/config include/generated
   [ -f include/config/auto.conf.cmd ] || : > include/config/auto.conf.cmd
   touch include/config/auto.conf.cmd include/config/auto.conf include/generated/autoconf.h 2>/dev/null || true
-  # Build only the kbuild host tools the external-module build needs (fixdep, modpost, ...); with
-  # the marker in place these do not trigger syncconfig.
+  # Build only fixdep. 'make scripts' is too broad on a headers tree -- it also builds host tools
+  # like sorttable and selinux/genheaders whose sources (tools/be_byteshift.h, classmap.h) the
+  # headers package omits. modpost is built narrowly by the 'make M=' modpost stage itself.
   make -j"$(nproc)" scripts_basic
-  make -j"$(nproc)" scripts
 else
   make prepare modules_prepare -j"$(nproc)"
 fi
