@@ -210,9 +210,16 @@ fi
 
 # --- build just the kvm modules --------------------------------------------------------
 if [ "${REALPC_PREPARED:-0}" = 1 ]; then
-  # The Proxmox headers tree is configured but ships no compiled host tools. Build just the
-  # kbuild host tools the external-module build needs (fixdep, modpost, ...). These targets use
-  # the already-prepared config and do NOT re-parse the Kconfig hierarchy, unlike modules_prepare.
+  # The headers tree ships a prepared config (include/config/auto.conf and
+  # include/generated/autoconf.h) but can lack include/config/auto.conf.cmd. Without that marker
+  # kbuild runs 'syncconfig', which re-parses the full Kconfig hierarchy the headers package does
+  # not ship (Documentation/Kconfig, ...). Provide the marker and make the generated config
+  # artifacts newer than .config so kbuild treats the config as up to date and skips syncconfig.
+  mkdir -p include/config include/generated
+  [ -f include/config/auto.conf.cmd ] || : > include/config/auto.conf.cmd
+  touch include/config/auto.conf.cmd include/config/auto.conf include/generated/autoconf.h 2>/dev/null || true
+  # Build only the kbuild host tools the external-module build needs (fixdep, modpost, ...); with
+  # the marker in place these do not trigger syncconfig.
   make -j"$(nproc)" scripts_basic
   make -j"$(nproc)" scripts
 else
