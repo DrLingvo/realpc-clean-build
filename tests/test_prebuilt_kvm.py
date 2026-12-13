@@ -110,7 +110,13 @@ class PrebuiltKvmRecipeTests(unittest.TestCase):
         self.assertIn('proxmox-headers-$KREL=$PKGVER', vend)
         self.assertIn('136673be77aba35dcce385b28737689ad64fd785a797e57897589aed08db6e45', vend)
         self.assertIn('proxmox-archive-keyring-trixie.gpg', vend)
-        self.assertIn('apt-get source', vend)          # patched kvm sources (quilt-applied)
+        # Patched kvm sources come from immutable git (the Proxmox repo has no deb-src), with the
+        # Proxmox patch series applied. 6.5 lives in the bookworm suite; its commit is discovered.
+        self.assertIn('git.proxmox.com/git/pve-kernel.git', vend)
+        self.assertIn('fetch_exact_commit', vend)
+        self.assertIn('patches/kernel/', vend)
+        self.assertIn('discover_pve_commit', vend)
+        self.assertIn('SUITE=bookworm', vend)
         self.assertIn('arch/x86/kvm', vend)
         self.assertIn('virt/kvm', vend)
         self.assertIn('/tree', vend)
