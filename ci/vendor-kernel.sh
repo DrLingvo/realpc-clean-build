@@ -162,6 +162,13 @@ cp -a "$headers_tree/." "$tree/"
 mkdir -p "$tree/arch/x86/kvm" "$tree/virt/kvm"
 cp -a "$prepared/arch/x86/kvm/." "$tree/arch/x86/kvm/"
 cp -a "$prepared/virt/kvm/." "$tree/virt/kvm/"
+# The headers package omits arch/x86/entry/syscalls (the syscall tables + generator the FORCE
+# 'archheaders' prepare step rebuilds include/generated/uapi/asm/unistd_*.h from). Overlay it so
+# the offline 'make M=' prepare chain can run.
+if [ -d "$prepared/arch/x86/entry" ]; then
+  mkdir -p "$tree/arch/x86/entry"
+  cp -a "$prepared/arch/x86/entry/." "$tree/arch/x86/entry/"
+fi
 cp -a "$config" "$tree/.config"
 cp -a "$symvers" "$tree/Module.symvers"
 
