@@ -42,6 +42,10 @@ fetch_pinned_source(){
       pve_commit=d4439e71d7865ecaa01a48033f96ff8ac1df16f8
       ubuntu_commit=660d1f05673c4e02cc3c2c056afc0dc14c0075f0
       ;;
+    6.5.13-6-pve)
+      pve_commit=d38aa1f095731cd7af52abad78fe131f55660dba
+      ubuntu_commit=262b099bd0e4cd21d7196abfeadb0fa2bc3512d6
+      ;;
     *) return 1 ;;
   esac
 

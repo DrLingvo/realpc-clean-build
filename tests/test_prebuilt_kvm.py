@@ -90,52 +90,34 @@ class PrebuiltKvmRecipeTests(unittest.TestCase):
         self.assertNotIn('REFUSING: vermagic differs from the installed kvm.ko', installer)
         self.assertIn('REFUSING: wrong kernel release', installer)
 
-    def test_container_builds_offline_from_vendored_tree(self):
-        # container-kvm.sh builds one kernel's module OFFLINE from vendor/<KREL>/tree -- no
-        # kernel source fetch, no pinned commits, no deb download here.
+    def test_container_builds_in_tree_from_pinned_source(self):
+        # container-kvm.sh builds one kernel's module in CI: source from pinned Proxmox git
+        # (REALPC_FORCE_GIT), .config + Module.symvers from the signed per-suite .deb pair.
         ci = self.read("ci/container-kvm.sh")
         self.assertIn(': "${KREL:?', ci)
-        self.assertIn('vendor/$KREL/tree', ci)
-        self.assertIn('REALPC_VENDOR_DIR="$PWD/vendor"', ci)
+        self.assertIn(': "${PKGVER:?', ci)
+        self.assertIn('REALPC_FORCE_GIT=1', ci)
+        self.assertIn('KERNEL_CONFIG=', ci)
+        self.assertIn('MODULE_SYMVERS=', ci)
+        self.assertIn('proxmox-kernel-$KREL=$PKGVER', ci)
+        self.assertIn('proxmox-headers-$KREL=$PKGVER', ci)
+        self.assertIn('136673be77aba35dcce385b28737689ad64fd785a797e57897589aed08db6e45', ci)  # trixie key pin
+        self.assertIn('SUITE=bookworm', ci)   # 6.5 lives in bookworm
         self.assertIn('bash kernel/build-kvm.sh', ci)
         self.assertIn('kvm-$KREL.ko', ci)
         self.assertIn('REALPC_CONFIG_SHA256=%s', ci)
-        self.assertNotIn('apt-get source', ci)       # no source fetch in the build container
-        self.assertNotIn('REALPC_FORCE_GIT', ci)
 
-    def test_vendor_workflow_pins_signed_packages_and_patched_sources(self):
-        # The one-time vendoring (not the build) is where the signed-package pins live.
-        vend = self.read("ci/vendor-kernel.sh")
-        self.assertIn('proxmox-kernel-$KREL=$PKGVER', vend)
-        self.assertIn('proxmox-headers-$KREL=$PKGVER', vend)
-        self.assertIn('136673be77aba35dcce385b28737689ad64fd785a797e57897589aed08db6e45', vend)
-        self.assertIn('proxmox-archive-keyring-trixie.gpg', vend)
-        # Patched kvm sources come from immutable git (the Proxmox repo has no deb-src), with the
-        # Proxmox patch series applied. 6.5 lives in the bookworm suite; its commit is discovered.
-        self.assertIn('git.proxmox.com/git/pve-kernel.git', vend)
-        self.assertIn('fetch_exact_commit', vend)
-        self.assertIn('patches/kernel/', vend)
-        self.assertIn('resolve_pve_source', vend)
-        self.assertIn('SUITE=bookworm', vend)
-        self.assertIn('arch/x86/kvm', vend)
-        self.assertIn('virt/kvm', vend)
-        self.assertIn('/tree', vend)
-        # Vendoring is the 'vendor' task of build.yml (so it is dispatchable from the default branch).
-        wf = self.read(".github/workflows/build.yml")
-        self.assertIn("task == 'vendor'", wf)
-        self.assertIn('ci/vendor-kernel.sh', wf)
-        self.assertIn('7.0.14-6-pve', wf)
-        self.assertIn('6.5.13-6-pve', wf)
-        self.assertIn('lfs: true', wf)
-
-    def test_build_matrix_builds_offline_per_kernel(self):
+    def test_build_matrix_builds_each_kernel_from_pins(self):
         build = self.read(".github/workflows/build.yml")
         self.assertNotIn("- 'kernel/**'", build)
-        self.assertIn('krel: [7.0.14-6-pve, 6.5.13-6-pve]', build)
-        self.assertIn('lfs: true', build)
-        self.assertIn('vendor/${{ matrix.krel }}/tree', build)
+        self.assertIn('krel: 7.0.14-6-pve, pkgver: 7.0.14-6', build)
+        self.assertIn('krel: 6.5.13-6-pve, pkgver: 6.5.13-6', build)
         self.assertIn('debian:trixie bash ci/container-kvm.sh', build)
         self.assertIn('name: out-kvm-${{ matrix.krel }}', build)
+        # The vendoring task / LFS trees are gone -- source comes from pinned git in CI.
+        self.assertNotIn("task == 'vendor'", build)
+        self.assertNotIn('vendor/', build)
+        self.assertNotIn('lfs: true', build)
 
     def test_release_accepts_one_or_more_prebuilt_modules(self):
         release = self.read(".github/workflows/release.yml")
@@ -145,16 +127,16 @@ class PrebuiltKvmRecipeTests(unittest.TestCase):
         self.assertIn('"${#kvm[@]}" -eq "${#kvm_info[@]}"', release)
         self.assertIn('"${kvm[@]}" "${kvm_info[@]}"', release)
 
-    def test_kernel_builder_offline_branch_and_fallback(self):
+    def test_kernel_builder_has_pins_for_both_kernels(self):
         build = self.read("kernel/build-kvm.sh")
         self.assertIn('KREL=${KREL:-$(uname -r)}', build)
-        self.assertIn('REALPC_VENDOR_DIR', build)
-        self.assertIn('$REALPC_VENDOR_DIR/$KREL/tree', build)
         self.assertIn('KERNEL_CONFIG', build)
         self.assertIn('MODULE_SYMVERS', build)
-        # The pinned-git fetch stays only as a fallback for a not-yet-vendored kernel.
-        self.assertIn('d4439e71d7865ecaa01a48033f96ff8ac1df16f8', build)
-        self.assertIn('660d1f05673c4e02cc3c2c056afc0dc14c0075f0', build)
+        # Immutable Proxmox git commit pins for both supported kernels.
+        self.assertIn('d4439e71d7865ecaa01a48033f96ff8ac1df16f8', build)   # 7.0.14 pve
+        self.assertIn('660d1f05673c4e02cc3c2c056afc0dc14c0075f0', build)   # 7.0.14 ubuntu
+        self.assertIn('d38aa1f095731cd7af52abad78fe131f55660dba', build)   # 6.5.13 pve
+        self.assertIn('262b099bd0e4cd21d7196abfeadb0fa2bc3512d6', build)   # 6.5.13 ubuntu
 
 
 if __name__ == '__main__':
