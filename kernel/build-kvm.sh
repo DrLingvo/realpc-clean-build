@@ -233,8 +233,15 @@ if [ "${REALPC_PREPARED:-0}" = 1 ]; then
   # not ship (Documentation/Kconfig, ...). Provide the marker and make the generated config
   # artifacts newer than .config so kbuild treats the config as up to date and skips syncconfig.
   mkdir -p include/config include/generated
-  [ -f include/config/auto.conf.cmd ] || : > include/config/auto.conf.cmd
-  touch include/config/auto.conf.cmd include/config/auto.conf include/generated/autoconf.h 2>/dev/null || true
+  # Timestamp policy: the headers tree ships prebuilt host tools (arch/x86/tools/relocs,
+  # tools/objtool, tools/bpf/resolve_btfids) but not their sources. Make the config INPUTS older
+  # than everything so kbuild never considers those prebuilt tools stale and tries to rebuild
+  # them from missing sources. Keep auto.conf.cmd present and newer than .config so syncconfig
+  # (which would re-parse the absent Kconfig hierarchy) is skipped.
+  touch -d '2000-01-01 00:00:00' .config \
+    include/config/auto.conf include/generated/autoconf.h include/generated/rustc_cfg 2>/dev/null || true
+  : > include/config/auto.conf.cmd
+  touch -d '2000-01-02 00:00:00' include/config/auto.conf.cmd 2>/dev/null || true
   # Build only the host tools the external module build needs: fixdep, modpost (link stage) and
   # genksyms (MODVERSIONS symbol versions during compile). 'make scripts' is too broad on a
   # headers tree -- it also builds sorttable/selinux host tools whose sources (tools/be_byteshift.h,
