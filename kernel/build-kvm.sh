@@ -191,13 +191,30 @@ if scripts/config --state MODVERSIONS 2>/dev/null | grep -qx y; then
   [ "$symvers" -ef Module.symvers ] || cp "$symvers" Module.symvers
 fi
 
+# --- choose where the kvm sources to patch+build live ----------------------------------
+# In-tree (full source): patch and build arch/x86/kvm inside $KSRC.
+# Offline (Proxmox headers tree): build as a TRUE external module from a dir OUTSIDE $KSRC, so
+# kbuild runs in external-module mode and does NOT trigger the in-tree prepare/archprepare/
+# archscripts chain (relocs, objtool, resolve_btfids), whose sources the headers package omits.
+# The headers tree is the kernel ($srctree) providing the prepared config + prebuilt host tools;
+# $KSRC/virt/kvm (overlaid at vendor time) supplies Makefile.kvm that the kvm Makefile includes.
+if [ "${REALPC_PREPARED:-0}" = 1 ]; then
+  EXT=/usr/src/realpc-kvmext-$KREL
+  rm -rf -- "$EXT"; mkdir -p "$EXT/arch/x86" "$EXT/virt"
+  cp -a "$KSRC/arch/x86/kvm" "$EXT/arch/x86/"   # module sources ($(KVM)=../../../virt/kvm -> $EXT/virt/kvm)
+  cp -a "$KSRC/virt/kvm" "$EXT/virt/"
+  KVMSRC="$EXT/arch/x86/kvm"
+else
+  KVMSRC="arch/x86/kvm"
+fi
+
 # --- apply the open anti-detection edits -----------------------------------------------
-python3 -I "$here/kvm-antidetect.py" arch/x86/kvm/x86.c
+python3 -I "$here/kvm-antidetect.py" "$KVMSRC/x86.c"
 
 # realpc Build B: per-VM DSE write-zero (locate + zero CI!g_CiOptions). Always compiled in;
 # inert unless a VM carries the realpc-dse marker. Must run after kvm-antidetect.py (it anchors
 # on functions that script also touches). See kernel/kvm-dse.py.
-python3 -I "$here/kvm-dse.py" arch/x86/kvm/x86.c
+python3 -I "$here/kvm-dse.py" "$KVMSRC/x86.c"
 
 # Optional, experimental: CPUID VM-exit jitter (off by default). Even when built in it stays
 # inert until an operator sets the realpc_cpuid_jitter module parameter. See
@@ -205,7 +222,7 @@ python3 -I "$here/kvm-dse.py" arch/x86/kvm/x86.c
 # detectors only) and its latency cost.
 if [ "${VM_EXIT_JITTER:-0}" = "1" ]; then
   echo "VM_EXIT_JITTER=1: adding the opt-in CPUID jitter hook"
-  python3 -I "$here/kvm-cpuid-jitter.py" arch/x86/kvm/cpuid.c
+  python3 -I "$here/kvm-cpuid-jitter.py" "$KVMSRC/cpuid.c"
 fi
 
 # --- build just the kvm modules --------------------------------------------------------
@@ -224,13 +241,17 @@ if [ "${REALPC_PREPARED:-0}" = 1 ]; then
   # classmap.h) the headers package omits. The per-directory targets pull only their own deps.
   make -j"$(nproc)" scripts_basic
   make -j"$(nproc)" scripts/mod/ scripts/genksyms/
+  # External-module build (M outside the tree) -> no prepare/archscripts; uses the prepared tree.
+  make -j"$(nproc)" -C "$KSRC" M="$KVMSRC" modules
+  built_ko="$KVMSRC/kvm.ko"
 else
   make prepare modules_prepare -j"$(nproc)"
+  make -j"$(nproc)" M=arch/x86/kvm
+  built_ko="arch/x86/kvm/kvm.ko"
 fi
-make -j"$(nproc)" M=arch/x86/kvm
 
 out="$here/out"; mkdir -p "$out"
-cp arch/x86/kvm/kvm.ko "$out/kvm.ko"
+cp "$built_ko" "$out/kvm.ko"
 echo
 echo "Built: $out/kvm.ko"
 echo "vermagic: $(modinfo -F vermagic "$out/kvm.ko")"
