@@ -693,15 +693,32 @@ hostpci0: 0000:00:02.0,snapshot=1
 CFG
   printf '%s\n' '-object early=1' > "$HOST_TOOLS_ARGS_D/100/10-early.args"
   printf '%s\n' '-set device.hostpci0.addr=0x02 -object vgpu=1' > "$HOST_TOOLS_ARGS_D/100/50-pve-intel-gpu.args"
+  # qm stub: status (stopped), config (cat the conf so ht_tags can read tags:),
+  # and set --tags (write a tags: line) so the CONTRACT v2 ownership claim works.
   qm(){
-    [[ "$1" == status ]] || return 1
-    printf 'status: stopped\n'
+    case "$1" in
+      status) printf 'status: stopped\n' ;;
+      config) cat "$PVE_QEMU_DIR/${2}.conf" 2>/dev/null ;;
+      set)
+        shift; local _vmid="$1"; shift
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            --tags) local _cf="$PVE_QEMU_DIR/${_vmid}.conf" _t="$2"; shift 2
+              { grep -v '^tags:' "$_cf" 2>/dev/null || true; printf 'tags: %s\n' "$_t"; } > "$_cf.t"
+              mv "$_cf.t" "$_cf" ;;
+            *) shift ;;
+          esac
+        done ;;
+      *) return 1 ;;
+    esac
   }
   configvm >/dev/null
   conf="$PVE_QEMU_DIR/100.conf"
   grep -q '^vga: none$' "$conf"
   grep -q '^hostpci0: 0000:00:02.0,pcie=1$' "$conf"
-  grep -q '^CONTRACT_VERSION=1$' "$STATE"
+  grep -q '^CONTRACT_VERSION=2$' "$STATE"
+  # CONTRACT v2: realpc claims the VM with ht-realpc
+  grep -q '^tags: ht-realpc$' "$conf"
   grep -q -- '-smbios file=.*smbios39-psu.bin' "$conf"
   ! grep -q -- 'smbios22-battery.bin' "$conf"
   [[ -s "$WORKDIR/profiles/100/smbios39-psu.bin" ]]
@@ -721,6 +738,18 @@ PY
   cp "$conf" "$contract/after-first.conf"
   configvm >/dev/null
   cmp "$conf" "$contract/after-first.conf" >/dev/null
+
+  # CONTRACT v2: realpc refuses a VM owned by another identity (ht-osx) and
+  # never writes its own identity tag onto it.
+  cat > "$PVE_QEMU_DIR/103.conf" <<'CFG'
+name: macos
+memory: 16384
+net0: e1000=02:F0:5D:01:02:07,bridge=vmbr0
+tags: ht-osx
+CFG
+  ( VMID=103; configvm ) >/dev/null 2>&1 \
+    && { echo "configvm did not refuse an ht-osx VM" >&2; exit 1; }
+  ! grep -q 'ht-realpc' "$PVE_QEMU_DIR/103.conf"
 
   # Another tool changes memory and its fragment after our recorded hash.
   printf '\nmemory: 8192\n' >> "$conf"

@@ -2,7 +2,7 @@
 ###############################################################################
 # realpc-setup.sh - install and update the open realpc build on Proxmox VE 9.
 # Repository: DrLingvo/realpc-clean-build
-# Script-Version: 2.0.0  (bump on every change to this script)
+# Script-Version: 2.1.0  (bump on every change to this script)
 #
 # Modes: check | install | update | configvm | rollback
 #   install  First-time full setup: userspace (QEMU host-sensors, OVMF, ACPI) plus the
@@ -88,7 +88,7 @@ CFG_SOURCE_ASSET="SOURCE-COMMIT"
 
 set -uo pipefail
 
-SCRIPT_VERSION="2.0.0"  # shown at startup; bump on every change to this script
+SCRIPT_VERSION="2.1.0"  # shown at startup; bump on every change to this script
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SELF_DIR="$(dirname "$SELF")"; SELF_NAME="$(basename "$SELF")"; SELF_NAME="${SELF_NAME%.*}"
@@ -246,6 +246,25 @@ st_set(){ mkdir -p "$WORKDIR" || die "Cannot create $WORKDIR"
           echo "$1=$2" >>"$STATE.tmp" || die "Cannot write $STATE.tmp"
           mv "$STATE.tmp" "$STATE" || die "Cannot update $STATE"; dbg "state $1=$2"; }
 st_get(){ [[ -f "$STATE" ]] && sed -n "s/^$1=//p" "$STATE" | tail -1; }
+
+# ---- host-tools ownership tags (CONTRACT v2) --------------------------------
+# A VM is owned via a Proxmox tag in the ht-* namespace. Identity tags are
+# mutually exclusive (ht-realpc XOR ht-osx); modifier tags (ht-vgpu, ht-viogpu)
+# stack on top. realpc claims ht-realpc and refuses to re-skin a VM that another
+# identity (e.g. ht-osx) already owns. These run inside the host-tools lock the
+# calling mode already holds, and preserve every existing tag (ht-* and foreign).
+ht_tags(){ qm config "$1" 2>/dev/null | awk -F': ' '/^tags:/{print $2; exit}' | tr ';,' '\n' | sed '/^$/d'; }
+ht_identity_of(){ local t; while IFS= read -r t; do case "$t" in
+      ht-realpc) echo realpc; return 0 ;; ht-osx) echo osx; return 0 ;; esac
+    done < <(ht_tags "$1"); echo ""; }
+ht_add_realpc_tag(){ # VMID: add ht-realpc preserving all other tags; idempotent
+  local vmid=$1 t; local -a tags=()
+  while IFS= read -r t; do [[ -n "$t" ]] && tags+=("$t"); done < <(ht_tags "$vmid")
+  for t in "${tags[@]:-}"; do [[ "$t" == ht-realpc ]] && return 0; done
+  tags+=("ht-realpc")
+  local joined; joined="$(printf '%s;' "${tags[@]}" | sed 's/;$//')"
+  qm set "$vmid" --tags "$joined" >/dev/null || die "Cannot write ownership tag ht-realpc on VM $vmid"
+}
 
 acquire_host_tools_lock(){
   command -v flock >/dev/null || die "flock is required for host-tools coordination"
@@ -762,7 +781,7 @@ record_install_state(){
   # a new release tag next to an old mode/kernel record after rollback.
   {
     grep -v -E '^(INSTALL_MODE|RELEASE_TAG|SOURCE_COMMIT|KERNEL_RELEASE|CONTRACT_VERSION)=' "$STATE" 2>/dev/null || true
-    printf 'INSTALL_MODE=%s\nRELEASE_TAG=%s\nSOURCE_COMMIT=%s\nKERNEL_RELEASE=%s\nCONTRACT_VERSION=1\n' \
+    printf 'INSTALL_MODE=%s\nRELEASE_TAG=%s\nSOURCE_COMMIT=%s\nKERNEL_RELEASE=%s\nCONTRACT_VERSION=2\n' \
       "$mode" "$RESOLVED_TAG" "$RESOLVED_COMMIT" "$kernel"
   } >"$STATE.tmp" || die "Cannot write $STATE.tmp"
   mv "$STATE.tmp" "$STATE" || die "Cannot update $STATE"
@@ -1116,6 +1135,11 @@ configvm(){ need_root
   for a in "${CFG_AML[@]}"; do [[ -f "$WORKDIR/$a" ]] || die "Missing $WORKDIR/$a; run normal/strong/update first"; done
   verify_assets "$WORKDIR" "$CFG_VM_TOOLS_ASSET" "${CFG_AML[@]}" || die "VM tools or ACPI files failed SHA-256 verification"
   [[ "$(qm status "$VMID" 2>/dev/null)" == *stopped* ]] || die "Stop VM $VMID before configvm"
+  # CONTRACT v2: identity is mutually exclusive. Refuse a VM owned by another
+  # identity (e.g. ht-osx / macOS) before touching its configuration.
+  local vm_owner; vm_owner="$(ht_identity_of "$VMID")"
+  [[ -z "$vm_owner" || "$vm_owner" == realpc ]] \
+    || die "VM $VMID is owned by ht-$vm_owner (another addon's identity, e.g. macOS); realpc will not re-skin it. Revert that owner first or use a different VM."
   if grep -q '^args:' "$conf" && [[ "$YES" != 1 ]]; then
     confirm "Rebuild the main args line and preserve host-tools fragments?" || { info "Canceled"; return 0; }
   fi
@@ -1239,6 +1263,8 @@ PY
   chmod --reference="$conf" "$conf.realpc-tmp"; mv "$conf.realpc-tmp" "$conf" \
     || die "Could not activate the VM configuration; rollback will be used"
   ok "Applied host-truth profile, per-disk SATA identities and profile MAC to VM $VMID"
+  # CONTRACT v2: claim this VM for realpc (ht-realpc), preserving existing tags.
+  ht_add_realpc_tag "$VMID" && ok "VM $VMID ownership tagged ht-realpc (CONTRACT v2)"
   # Pin the VM to host CPUs (enables cpu-pm's native MWAIT/HLT + APERF/MPERF) and/or back it
   # with hugepages. Set via the Proxmox API so the conf stays valid; rollback restores the
   # pre-configvm conf (backed up above), which drops these keys again.
@@ -1271,7 +1297,7 @@ PY
       fi
     fi
   fi
-  st_set CONTRACT_VERSION 1
+  st_set CONTRACT_VERSION 2
   st_set "CONF_SHA_$VMID" "$(sha256sum "$conf" | awk '{print $1}')"
   info "The gateway and bridge can still observe the generated MAC; this is expected network exposure."
   ok "Done. Start the VM and check sensors with HWiNFO/AIDA64."
